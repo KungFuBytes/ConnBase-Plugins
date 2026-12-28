@@ -34,6 +34,8 @@ let sqlJsPromise: Promise<SqlJsStatic> | null = null;
 
 class SqliteSessionError extends Error {}
 
+type SqliteStreamRequest = Parameters<SqlRowStream>[0] & { requireCommitted?: boolean };
+
 // export() reopens only main. A temporary object can shadow a table in main,
 // so a copied statement could silently resolve its target to another table.
 function requireStandalone(db: SqlJsDatabase) {
@@ -89,6 +91,7 @@ export class SqliteAdapter implements SqlAdapter {
   readonly capabilities: Readonly<Record<string, unknown>>;
   private busy?: { abort: () => void; done: Promise<void> };
   private fileStamp?: string;
+  private unsavedChanges = false;
   readonly kind = 'sql' as const;
   private db: SqlJsDatabase | null = null;
   private readonly filePath: string;
@@ -99,7 +102,7 @@ export class SqliteAdapter implements SqlAdapter {
     this.filePath = config.filePath || config.database || ':memory:';
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
-    this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows,
+    this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows, 'sql.committed-stream': true,
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
   }
@@ -121,6 +124,7 @@ export class SqliteAdapter implements SqlAdapter {
       }
     }
     this.db.run('PRAGMA foreign_keys = ON;');
+    this.unsavedChanges = false;
   }
 
   async disconnect(): Promise<void> {
@@ -148,8 +152,17 @@ export class SqliteAdapter implements SqlAdapter {
     return [info.ino,info.mtimeNs,info.size].join('/');
   }
 
+  private verifyFileStamp(): void {
+    if (this.isMemory) return;
+    try {
+      if (this.fileStamp === this.stamp()) return;
+    } catch { /* The file may have disappeared, become inaccessible or acquired a journal. */ }
+    throw Error('SQLite 文件已更改或不可用，请重新连接。');
+  }
+
   private saveToDisk(source = this.db): void {
     if (this.isMemory || this.readOnly || !this.db) return;
+    if (source === this.db) this.unsavedChanges = true;
     requireStandalone(source!);
     const data = source!.export();
     source!.run('PRAGMA foreign_keys=ON');
@@ -161,6 +174,7 @@ export class SqliteAdapter implements SqlAdapter {
       }
       fs.renameSync(temp,this.filePath);
       this.fileStamp = this.stamp();
+      this.unsavedChanges = false;
     } finally { fs.rmSync(temp,{force:true}); }
   }
 
@@ -176,14 +190,22 @@ export class SqliteAdapter implements SqlAdapter {
     finally { this.busy=undefined; parent.removeEventListener('abort',abort); }
   }
 
-  private streamRows: SqlRowStream = (req,push,parent) => this.exclusive(parent,async (db,signal) => {
+  private streamRows: SqlRowStream = (req: SqliteStreamRequest, push, parent) => this.exclusive(parent, async (db, signal) => {
     assertReadOnlySql(req.sql,'sqlite');
+    this.verifyFileStamp();
+    if (req.requireCommitted) {
+      if (inTransaction(db)) throw new SqliteSessionError('传输前请先提交或回滚当前 SQLite 事务。');
+      if (this.unsavedChanges) throw new SqliteSessionError('SQLite 存在未保存的更改，请核对源文件后重新连接。');
+      requireStandalone(db);
+    }
     const stmt = db.prepare(req.sql);
     try {
       verifyFields(stmt.getColumnNames(),req.fields);
       function *values() { while (stmt.step()) yield stmt.get(); }
       await consumeRows(values(),req.fields,push,signal);
     } finally { stmt.free(); }
+    // A push can wait on network I/O. Recheck even after the last batch, before produce can commit.
+    this.verifyFileStamp();
   });
 
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.exclusive(parent,async (original,signal) => {
@@ -220,7 +242,7 @@ export class SqliteAdapter implements SqlAdapter {
     const req = mergeRequest(input, 'sqlite');
     return this.exclusive(parent, async (original, signal) => {
       if (this.readOnly) throw Error('只读连接不能合并。');
-      if (!this.isMemory && this.fileStamp !== this.stamp()) throw Error('SQLite 文件已更改，请重新连接。');
+      this.verifyFileStamp();
       if (req.preview) {
         requireStandalone(original);
         if (inTransaction(original)) throw new SqliteSessionError('请先结束当前 SQL 事务。');
@@ -548,6 +570,8 @@ export class SqliteAdapter implements SqlAdapter {
       }
     }
 
+    // Earlier statements can have succeeded in memory before a later error suppresses saveToDisk().
+    if (shouldPersist && hasError && !this.isMemory && !this.readOnly) this.unsavedChanges = true;
     if (shouldPersist && !hasError && !this.isMemory && !this.readOnly && !inTransaction(db)) {
       try { this.saveToDisk(); }
       catch (err) {

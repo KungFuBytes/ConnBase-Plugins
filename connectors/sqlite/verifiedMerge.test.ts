@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConnectionConfig } from '../../sdk/driver';
-import type { SqlVerifiedMerge } from '../../drivers/tableStream';
+import type { SqlRowStream, SqlVerifiedMerge } from '../../drivers/tableStream';
 import { SqliteAdapter } from './adapter';
 
 vi.mock('sql.js/dist/sql-wasm.wasm?url&inline', async () => {
@@ -17,8 +17,8 @@ const request: Parameters<SqlVerifiedMerge>[0] = {
 };
 const signal = new AbortController().signal;
 const ignore = async () => {};
-async function fixture(filePath = ':memory:') {
-  const adapter = new SqliteAdapter({ type: 'sqlite', filePath } as ConnectionConfig);
+async function fixture(filePath = ':memory:', readOnly = false) {
+  const adapter = new SqliteAdapter({ type: 'sqlite', filePath, readOnly } as ConnectionConfig);
   await adapter.connect();
   const run = async (sql: string) => {
     const result = await adapter.executeQuery(sql);
@@ -27,8 +27,78 @@ async function fixture(filePath = ':memory:') {
   };
   const merge = adapter.capabilities['sql.verified-merge'] as SqlVerifiedMerge;
   const native = () => (adapter as unknown as { db: import('sql.js').Database }).db;
-  return { native, run, merge, close: () => adapter.disconnect() };
+  const stream = adapter.capabilities['sql.stream-rows'] as SqlRowStream;
+  return { native, adapter, run, merge, stream, close: () => adapter.disconnect() };
 }
+
+describe('SQLite streaming source', () => {
+  const query = { database: 'main', sql: 'SELECT id, value FROM main.items', fields: ['id','value'] };
+  const committed = { ...query, requireCommitted: true };
+  it.each([false, true])('refuses a stale preview or an external write during the last push (readOnly=%s)', async readOnly => {
+    const dir = await mkdtemp(join(tmpdir(), 'connbase-stream-'));
+    const file = join(dir, 'source.sqlite');
+    const writer = await fixture(file);
+    try {
+      await writer.run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      await writer.run("INSERT INTO items VALUES (1,'original')");
+      const source = await fixture(file, readOnly);
+      try {
+        expect(source.adapter.capabilities['sql.committed-stream']).toBe(true);
+        const preview = vi.fn(ignore);
+        await source.stream(committed, preview, signal);
+        expect(preview).toHaveBeenCalledExactlyOnceWith([{ id: 1, value: 'original' }]);
+        await writer.run("UPDATE items SET value='external'");
+        const push = vi.fn(ignore);
+        await expect(source.stream(committed, push, signal)).rejects.toThrow(/文件已更改/);
+        await expect(source.stream(query, push, signal)).rejects.toThrow(/文件已更改/);
+        expect(push).not.toHaveBeenCalled();
+      } finally { await source.close(); }
+      const fresh = await fixture(file, readOnly);
+      try {
+        await expect(fresh.stream(committed, async rows => {
+          expect(rows).toEqual([{ id: 1, value: 'external' }]);
+          await writer.run("UPDATE items SET value='modified'");
+        }, signal)).rejects.toThrow(/文件已更改/);
+        expect(await writer.run('SELECT value FROM items')).toEqual([{ value: 'modified' }]);
+      } finally { await fresh.close(); }
+    } finally { await writer.close(); await unlink(file); await rmdir(dir); }
+  });
+
+  it('rejects pending edits for transfer but preserves ordinary session-visible streams and rollback', async () => {
+    const { run, stream, close } = await fixture();
+    try {
+      await run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      await run('BEGIN');
+      await run("INSERT INTO items VALUES (1,'pending')");
+      const read = vi.fn(ignore);
+      await expect(stream(committed, read, signal)).rejects.toThrow(/事务/);
+      expect(read).not.toHaveBeenCalled();
+      await stream(query, read, signal);
+      expect(read).toHaveBeenCalledExactlyOnceWith([{ id: 1, value: 'pending' }]);
+      await run('ROLLBACK');
+      await stream(committed, read, signal);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally { await close(); }
+  });
+
+  it('rejects an in-memory partial script when a later failure prevented the file save', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'connbase-stream-'));
+    const file = join(dir, 'source.sqlite');
+    const { adapter, run, stream, close } = await fixture(file);
+    try {
+      await run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      const snapshot = await readFile(file);
+      const result = await adapter.executeQuery("INSERT INTO items VALUES (1,'memory only'); SELECT * FROM missing");
+      expect(result.hasError).toBe(true);
+      const read = vi.fn(ignore);
+      await expect(stream(committed, read, signal)).rejects.toThrow(/未保存/);
+      expect(read).not.toHaveBeenCalled();
+      expect(await readFile(file)).toEqual(snapshot);
+      await stream(query, read, signal);
+      expect(read).toHaveBeenCalledExactlyOnceWith([{ id: 1, value: 'memory only' }]);
+    } finally { await close(); await unlink(file); await rmdir(dir); }
+  });
+});
 
 describe('SQLite verified merge', () => {
   it.each(['skip','update','upsert'] as const)('previews and applies %s by composite key in input order', async mode => {

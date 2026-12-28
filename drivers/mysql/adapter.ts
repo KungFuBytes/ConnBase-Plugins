@@ -358,11 +358,8 @@ export class MysqlAdapter implements SqlAdapter {
       if (meta.length !== 1 || meta[0].ENGINE !== 'InnoDB' || meta[0].TABLE_TYPE !== 'BASE TABLE') {
         throw Error('仅支持 InnoDB 基表。');
       }
+      await this.verifyNoTriggers(db, req);
       if (merge) await this.verifyMergeTarget(db, req);
-      const [triggers] = await db.execute<RowDataPacket[]>(
-        'SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',
-        [req.database,req.table]);
-      if (triggers.length) throw Error('不支持带触发器的目标表。');
       const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
       const primary = indexes.filter(r => r.Key_name === 'PRIMARY');
       if (merge && primary.some(r => !r.Column_name || r.Sub_part != null)) throw Error('不支持前缀或表达式主键。');
@@ -394,7 +391,22 @@ export class MysqlAdapter implements SqlAdapter {
     }
   }
 
-  private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {
+  private async verifyNoTriggers(db: mysql.Connection, req: SqlAppendRequest) {
+    const unavailable = '无法核对目标表触发器，请确认当前账号或已启用角色具有 TRIGGER 权限。';
+    let triggers: RowDataPacket[];
+    try {
+      if (this.config.type === 'mysql' && !await this.canInspectTriggers(db, req)) throw Error(unavailable);
+      [triggers] = await db.execute<RowDataPacket[]>(
+        'SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',
+        [req.database, req.table]);
+    } catch {
+      // A native permission error can contain account names or host details.
+      throw Error(unavailable);
+    }
+    if (triggers.length) throw Error('不支持带触发器的目标表。');
+  }
+
+  private async canInspectTriggers(db: mysql.Connection, req: SqlAppendRequest) {
     // An empty TRIGGERS result is not proof if the account cannot see this table's triggers.
     const [rights] = await db.execute<RowDataPacket[]>(
       "WITH principals(grantee) AS (SELECT CONCAT(QUOTE(LEFT(CURRENT_USER(),CHAR_LENGTH(CURRENT_USER())-" +
@@ -405,7 +417,10 @@ export class MysqlAdapter implements SqlAdapter {
       "UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?) " +
       'SELECT 1 FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
       [req.database, req.database, req.table]);
-    if (!rights.length) throw Error('无法核对目标表触发器，请确认当前账号或已启用角色具有 TRIGGER 权限。');
+    return rights.length > 0;
+  }
+
+  private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {
     const [effects] = await db.execute<RowDataPacket[]>(
       "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? " +
       "AND (GENERATION_EXPRESSION<>'' OR LOWER(EXTRA) LIKE '%on update%') " +

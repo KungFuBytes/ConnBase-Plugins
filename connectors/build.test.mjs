@@ -26,7 +26,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       type: entry.name, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
     }, '127.0.0.1', runtime.defaultPort, false);
     assert.equal(db.kind, runtime.profile.kind);
-    for (const flag of ['sql.safe-mutations', 'sql.cancel-query']) {
+    for (const flag of ['sql.safe-mutations', 'sql.cancel-query', 'sql.committed-stream']) {
       assert.equal(runtime.profile.capabilities.includes(flag), db.capabilities?.[flag] === true);
     }
     assert.equal(runtime.profile.capabilities.includes('sql.manual-transaction'),
@@ -41,6 +41,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
         type: entry.name, readOnly: true, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
       }, '127.0.0.1', runtime.defaultPort, false);
       assert.equal(read.capabilities['sql.verified-merge'], undefined);
+      assert.equal(read.capabilities['sql.committed-stream'] === true, entry.name === 'sqlite');
       assert.equal(typeof db.capabilities['sql.verified-append'], 'function');
       assert.notEqual(db.capabilities['sql.verified-append'], db.capabilities['sql.verified-merge']);
     }
