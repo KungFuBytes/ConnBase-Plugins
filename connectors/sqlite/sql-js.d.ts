@@ -14,7 +14,8 @@ declare module 'sql.js' {
 
   export interface Database {
     run(sql: string, params?: unknown[]): Database;
-    prepare(sql: string): Statement;
+    prepare(sql: string, params?: unknown[]): Statement;
+    exec(sql: string): { columns: string[]; values: unknown[][] }[];
     getRowsModified(): number;
     export(): Uint8Array;
     close(): void;

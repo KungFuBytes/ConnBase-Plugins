@@ -21,6 +21,8 @@ import {
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../../drivers/sqlGrid';
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
 import path from 'node:path';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url&inline';
@@ -33,7 +35,9 @@ export async function loadSqlJs(): Promise<SqlJsStatic> {
 }
 
 export class SqliteAdapter implements SqlAdapter {
-  readonly capabilities = { 'sql.safe-mutations': true };
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  private busy?: { abort: () => void; done: Promise<void> };
+  private fileStamp?: string;
   readonly kind = 'sql' as const;
   private db: SqlJsDatabase | null = null;
   private readonly filePath: string;
@@ -44,11 +48,14 @@ export class SqliteAdapter implements SqlAdapter {
     this.filePath = config.filePath || config.database || ':memory:';
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
+    this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows,
+      ...(!this.readOnly && {'sql.verified-append': this.appendRows}) };
   }
 
   async connect(): Promise<void> {
     const SQL = await loadSqlJs();
     if (!this.isMemory && fs.existsSync(this.filePath)) {
+      this.fileStamp = this.stamp();
       const fileBuf = fs.readFileSync(this.filePath);
       this.db = new SQL.Database(new Uint8Array(fileBuf));
     } else {
@@ -65,25 +72,97 @@ export class SqliteAdapter implements SqlAdapter {
   }
 
   async disconnect(): Promise<void> {
+    if (this.busy) {
+      this.busy.abort();
+      await this.busy.done;
+    }
     if (this.db) {
-      if (!this.isMemory && !this.readOnly) {
-        this.saveToDisk();
-      }
       this.db.close();
       this.db = null;
     }
   }
 
   private ensureDb(): SqlJsDatabase {
+    if (this.busy) throw Error('当前 SQLite 会话正在传输，请稍后重试。');
     if (!this.db) throw new Error('SQLite database is not connected.');
     return this.db;
   }
 
-  private saveToDisk(): void {
-    if (this.isMemory || this.readOnly || !this.db) return;
-    const data = this.db.export();
-    fs.writeFileSync(this.filePath, Buffer.from(data));
+  private stamp() {
+    const info = fs.lstatSync(this.filePath,{bigint:true});
+    if (!info.isFile() || info.nlink !== 1n || fs.existsSync(this.filePath+'-wal') || fs.existsSync(this.filePath+'-journal')) {
+      throw Error('请选择没有活动日志的独立 SQLite 文件。');
+    }
+    return [info.ino,info.mtimeNs,info.size].join('/');
   }
+
+  private saveToDisk(source = this.db): void {
+    if (this.isMemory || this.readOnly || !this.db) return;
+    const data = source!.export();
+    source!.run('PRAGMA foreign_keys=ON');
+    const temp = this.filePath+'.'+randomUUID()+'.tmp';
+    try {
+      fs.writeFileSync(temp,data,{flag:'wx',mode:0o600});
+      if (this.fileStamp === undefined ? fs.existsSync(this.filePath) : this.stamp() !== this.fileStamp) {
+        throw Error('SQLite 文件已在外部更改，未覆盖原文件，请重新连接。');
+      }
+      fs.renameSync(temp,this.filePath);
+      this.fileStamp = this.stamp();
+    } finally { fs.rmSync(temp,{force:true}); }
+  }
+
+  private async exclusive(parent: AbortSignal, work: (db: SqlJsDatabase, signal: AbortSignal) => Promise<void>) {
+    const db = this.ensureDb();
+    parent.throwIfAborted();
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    parent.addEventListener('abort',abort,{once:true});
+    const done = Promise.resolve().then(()=>work(db,controller.signal));
+    this.busy = {abort,done:done.catch(()=>{})};
+    try { await done; }
+    finally { this.busy=undefined; parent.removeEventListener('abort',abort); }
+  }
+
+  private streamRows: SqlRowStream = (req,push,parent) => this.exclusive(parent,async (db,signal) => {
+    assertReadOnlySql(req.sql,'sqlite');
+    const stmt = db.prepare(req.sql);
+    try {
+      verifyFields(stmt.getColumnNames(),req.fields);
+      function *values() { while (stmt.step()) yield stmt.get(); }
+      await consumeRows(values(),req.fields,push,signal);
+    } finally { stmt.free(); }
+  });
+
+  private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.exclusive(parent,async (original,signal) => {
+    if (this.readOnly) throw Error('只读连接不能写入。');
+    const SQL = await loadSqlJs();
+    // sql.js export closes its database. Work in a private copy until both
+    // the database commit and, for a file, the atomic rename have succeeded.
+    const data = original.export();
+    original.run('PRAGMA foreign_keys=ON');
+    const db = new SQL.Database(data);
+    try {
+      db.run('PRAGMA foreign_keys=ON');
+      db.run('BEGIN');
+      const pk = db.exec('PRAGMA table_info('+quoteIdent(req.table,'sqlite')+')')[0];
+      verifyFields((pk?.values ?? []).filter(r=>Number(r[5])>0).map(r=>String(r[1])).sort(),[...req.keys].sort());
+      await produce(verifiedBatches('sqlite',req,async (sql,args) => {
+        db.run(sql,args.map(v=>typeof v==='boolean' ? Number(v) : v));
+        return db.getRowsModified();
+      },async (sql,args) => {
+        const stmt = db.prepare(sql,args.map(v=>typeof v==='boolean' ? Number(v) : v));
+        const rows:unknown[][] = [];
+        try { while (stmt.step()) rows.push(stmt.get()); }
+        finally { stmt.free(); }
+        return rows;
+      },signal));
+      signal.throwIfAborted();
+      db.run('COMMIT');
+      this.saveToDisk(db);
+      this.db = db;
+      original.close();
+    } finally { if (this.db !== db) db.close(); }
+  });
 
   private queryRows(sql: string): { columns: string[]; rows: Record<string, unknown>[] } {
     const db = this.ensureDb();

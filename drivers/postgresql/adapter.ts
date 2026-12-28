@@ -24,6 +24,7 @@ import {
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { ManualSessions } from '../manualTransaction';
+import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import { Client, Pool, type PoolConfig } from 'pg';
 
 export class PostgresAdapter implements SqlAdapter {
@@ -44,9 +45,69 @@ export class PostgresAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = {
       'sql.safe-mutations': true, 'sql.cancel-query': true,
+      'sql.stream-rows': this.streamRows,
+      ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
+
+  private async transferSession(database: string, parent: AbortSignal, readOnly: boolean,
+    work: (db: Client, signal: AbortSignal) => Promise<void>) {
+    return withCancellation(this.running,parent,async signal => {
+      if (!readOnly && this.readOnly) throw Error('只读连接不能写入。');
+      this.getPool(database);
+      const db = new Client({...this.connectionOptions(database),statement_timeout:30000});
+      let lost = false;
+      db.on('error',()=>{ lost=true; });
+      let closing: Promise<void> | undefined;
+      const close = () => { closing ??= db.end().catch(()=>{}); };
+      signal.addEventListener('abort',close,{once:true});
+      try {
+        await db.connect();
+        signal.throwIfAborted();
+        await db.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
+        await work(db,signal);
+        signal.throwIfAborted();
+        if (lost) throw Error('服务端会话已断开。');
+        signal.removeEventListener('abort',close);
+        if (!readOnly) {
+          try {
+            const res = await db.query('COMMIT');
+            if (res.command !== 'COMMIT') throw Error();
+          } catch { throw Error('提交结果未知，请先核对目标表。'); }
+        } else await db.query('ROLLBACK');
+      } finally {
+        signal.removeEventListener('abort',close);
+        close();
+        await closing;
+      }
+    });
+  }
+
+  private streamRows: SqlRowStream = (req,push,parent) => this.transferSession(req.database,parent,true,async (db,signal) => {
+    assertReadOnlySql(req.sql,'postgresql');
+    await db.query('DECLARE cb_source NO SCROLL CURSOR FOR '+req.sql);
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = await db.query({ text:'FETCH FORWARD 128 FROM cb_source', rowMode:'array' });
+      verifyFields(batch.fields.map(f=>f.name),req.fields);
+      await consumeRows(batch.rows,req.fields,push,signal);
+      if (batch.rows.length < 128) return;
+    }
+  });
+
+  private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.transferSession(req.database,parent,false,async (db,signal) => {
+    const target = qualifyTable(req.table,'postgresql',req.database,req.schema);
+    await db.query('LOCK TABLE '+target+' IN ROW EXCLUSIVE MODE');
+    const pk = await db.query(
+      "SELECT a.attname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indrelid=c.oid "+
+      "JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=ANY(i.indkey) "+
+      "WHERE c.oid=$1::regclass AND c.relkind='r' AND i.indisprimary", [target]);
+    verifyFields(pk.rows.map(r=>String(r.attname)).sort(),[...req.keys].sort());
+    await produce(verifiedBatches('postgresql',req,
+      async (text,values) => (await db.query({text,values})).rowCount ?? -1,
+      async (text,values) => (await db.query({text,values,rowMode:'array'})).rows,signal));
+  });
 
   private connectionOptions(database: string, control = false): PoolConfig {
     const sslOpts = buildTlsOptions(this.config.ssl);

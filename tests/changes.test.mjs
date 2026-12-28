@@ -23,6 +23,7 @@ test('a local implementation, panel or manifest selects only its own package', (
 });
 
 test('shared driver changes affect every declared consumer', () => {
+  assert.deepEqual(affected('drivers/tableStream.ts'), ['kingbase','mysql','oceanbase','opengauss','postgresql','sqlite']);
   for (const file of ['drivers/manualSql.ts', 'drivers/manualTransaction.ts']) {
     assert.deepEqual(affected(file), ['kingbase', 'mysql', 'oceanbase', 'opengauss', 'postgresql']);
   }

@@ -24,6 +24,8 @@ import {
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { ManualSessions } from '../manualTransaction';
+import { createConnection } from 'mysql2';
+import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -53,6 +55,8 @@ export class MysqlAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = {
       'sql.safe-mutations': true, 'sql.cancel-query': true,
+      'sql.stream-rows': this.streamRows,
+      ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -279,6 +283,73 @@ export class MysqlAdapter implements SqlAdapter {
       executedSql: dataSql,
     };
   }
+
+  private streamRows: SqlRowStream = (req,push,parent) => withCancellation(this.running,parent,async signal => {
+    this.ensurePool();
+    assertReadOnlySql(req.sql,'mysql');
+    const db = createConnection({ ...this.controlOptions, database:req.database, rowsAsArray:true,
+      multipleStatements:false, jsonStrings:true });
+    const cancel = () => db.destroy();
+    signal.addEventListener('abort', cancel, {once:true});
+    try {
+      const query = db.query(req.sql);
+      let fields: string[] = [];
+      query.on('fields', cols => { fields = Array.isArray(cols) ? cols.map(c => c.name) : []; });
+      const rows = query.stream({highWaterMark:16});
+      const stop = () => rows.destroy(new Error('已取消读取。'));
+      signal.addEventListener('abort',stop,{once:true});
+      try {
+        await consumeRows(rows,req.fields,async batch => {
+          verifyFields(fields,req.fields);
+          await push(batch);
+        },signal);
+        verifyFields(fields,req.fields);
+      } finally { signal.removeEventListener('abort',stop); }
+    } finally {
+      signal.removeEventListener('abort',cancel);
+      db.destroy();
+    }
+  });
+
+  private appendRows: SqlVerifiedAppend = (req,produce,parent) => withCancellation(this.running,parent,async signal => {
+    this.ensurePool();
+    if (this.readOnly) throw Error('只读连接不能写入。');
+    const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false});
+    const cancel = () => db.destroy();
+    signal.addEventListener('abort',cancel,{once:true});
+    try {
+      signal.throwIfAborted();
+      const target = qualifyTable(req.table,'mysql',req.database);
+      await db.beginTransaction();
+      await db.query('SELECT 1 FROM '+target+' LIMIT 0');
+      const [meta] = await db.execute<RowDataPacket[]>(
+        'SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
+        [req.database,req.table]);
+      if (meta.length !== 1 || meta[0].ENGINE !== 'InnoDB' || meta[0].TABLE_TYPE !== 'BASE TABLE') {
+        throw Error('仅支持 InnoDB 基表。');
+      }
+      const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
+      verifyFields(indexes.filter(r => r.Key_name === 'PRIMARY').map(r => String(r.Column_name)).sort(),[...req.keys].sort());
+      await produce(verifiedBatches('mysql',req,async (sql,args) => {
+        const [res] = await db.execute<ResultSetHeader>({sql,timeout:30000},args);
+        if (res.warningStatus || !(res.serverStatus & 1)) throw Error('服务端返回警告或事务已结束。');
+        return res.affectedRows;
+      },async (sql,args) => {
+        const [rows] = await db.execute<RowDataPacket[][]>({sql,rowsAsArray:true,timeout:30000},args);
+        return rows;
+      },signal));
+      signal.throwIfAborted();
+      signal.removeEventListener('abort',cancel);
+      try { await db.query({sql:'COMMIT',timeout:15000}); }
+      catch { throw Error('提交结果未知，请先核对目标表。'); }
+    } catch (error) {
+      if (!signal.aborted) await db.rollback().catch(()=>{});
+      throw error;
+    } finally {
+      signal.removeEventListener('abort',cancel);
+      db.destroy();
+    }
+  });
 
   private async interrupt(threadId:number) {
     if(!this.controlOptions || !Number.isSafeInteger(threadId) || threadId<=0) throw new Error('当前查询没有可取消的会话。');
