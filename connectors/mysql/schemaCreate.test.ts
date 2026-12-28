@@ -29,14 +29,21 @@ function ordinaryCatalog() {
 function fixture(readOnly=false){
   const adapter=new MysqlAdapter({type:'mysql',readOnly} as ConnectionConfig,'127.0.0.1',0);
   Object.assign(adapter,{pool:{},controlOptions:{}});
-  const options={available:true,occupied:false,warning:false,server:'a',lost:false,partial:0,visible:1,generated:0};
+  const options={available:true,occupied:false,warning:false,server:'a',lost:false,partial:0,visible:1,generated:0,
+    mode:'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',innodbStrict:1,requirePk:0};
   const catalog=ordinaryCatalog();
   const run=vi.fn(async(input:string|{sql:string})=>{
     const sql=typeof input==='string'?input:input.sql;
-    if(sql.startsWith('SET '))return [[]];
+    if(sql.startsWith('SET ')){
+      if(/sql_mode|innodb_strict_mode|sql_require_primary_key/i.test(sql))throw Error('Unexpected SET');
+      return [[]];
+    }
     if(sql.includes('SCHEMA_PRIVILEGES'))return [options.available?[{privilege:'SELECT'},{privilege:'CREATE'},{privilege:'TRIGGER'}]:[]];
     if(sql.includes('information_schema.SCHEMATA'))return [[{server_id:options.server,db_name:'shop',fold:1,
-      partial:options.partial,visible_pk:options.visible,automatic_pk:options.generated}]];
+      partial:options.partial,visible_pk:options.visible,automatic_pk:options.generated,
+      sql_modes:sql.includes('@@SESSION.sql_mode')?options.mode:undefined,
+      innodb_strict:sql.includes('@@SESSION.innodb_strict_mode')?options.innodbStrict:undefined,
+      require_pk:sql.includes('@@SESSION.sql_require_primary_key')?options.requirePk:undefined}]];
     if(sql==='START TRANSACTION READ ONLY'||sql.startsWith('SELECT 1 FROM `shop`.`items` LIMIT '))return [[]];
     if(sql.includes('information_schema.COLLATIONS'))return [[{TABLE_SCHEMA:'shop',TABLE_NAME:'items',
       collation_name:'utf8mb4_bin',charset_name:'utf8mb4'}]];
@@ -124,6 +131,39 @@ it('refuses duplicate secondary keys and unindexable full columns at probe time'
     const columns=indexed.columns.map(c=>c.name==='catalog'?{...c,type}:c);
     await expect(call({...probe,definition:{...indexed,columns}},signal)).rejects.toThrow();
   }
+  expect(writes()).toEqual([]);
+});
+
+it('requires strict SQL and InnoDB modes for both preview and the actual CREATE session',async()=>{
+  const {call,options,writes}=fixture();
+  const request={...probe,definition:indexed};
+  options.mode='STRICT_ALL_TABLES';
+  const preview=await call(request,signal);
+  if(preview.kind!=='missing')throw Error('No preview');
+  const apply={...request,action:'create' as const,sql:preview.sql,indexSql:preview.indexSql,expected:preview.identity};
+  for(const [mode,innodbStrict] of [
+    ['',1],['NO_ENGINE_SUBSTITUTION',1],['NOT_STRICT_ALL_TABLES,STRICT_TRANS_TABLES_EXTRA',1],
+    ['STRICT_ALL_TABLES',0],['STRICT_TRANS_TABLES',0],
+  ] as const){
+    options.mode=mode;
+    options.innodbStrict=innodbStrict;
+    await expect(call(request,signal)).rejects.toThrow();
+    await expect(call(apply,signal)).rejects.toThrow();
+  }
+  expect(await call(source,signal)).toMatchObject({kind:'source',definition:indexed});
+  expect(writes()).toEqual([]);
+});
+
+it('rejects a missing primary key when the target session requires one',async()=>{
+  const {call,options,writes}=fixture();
+  const noKey={...probe,definition:{...indexed,primaryKey:[]}};
+  const preview=await call(noKey,signal);
+  if(preview.kind!=='missing')throw Error('No preview');
+  options.requirePk=1;
+  await expect(call(noKey,signal)).rejects.toThrow();
+  await expect(call({...noKey,action:'create',sql:preview.sql,indexSql:preview.indexSql,
+    expected:preview.identity},signal)).rejects.toThrow();
+  expect(await call({...probe,definition:indexed},signal)).toMatchObject({kind:'missing'});
   expect(writes()).toEqual([]);
 });
 

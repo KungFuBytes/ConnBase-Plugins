@@ -15,6 +15,8 @@ async function namespace(db:Connection,req:CreateRequest) {
   const {database,table}=req;
   const scope=await read(db,'SELECT @@server_uuid AS server_id,SCHEMA_NAME AS db_name,@@lower_case_table_names AS fold,'+
     '@@GLOBAL.partial_revokes AS partial,@@SESSION.sql_generate_invisible_primary_key AS automatic_pk,'+
+    '@@SESSION.sql_mode AS sql_modes,@@SESSION.innodb_strict_mode AS innodb_strict,'+
+    '@@SESSION.sql_require_primary_key AS require_pk,'+
     '@@SESSION.show_gipk_in_create_table_and_information_schema AS visible_pk '+
     'FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?',[database]);
   const info=scope[0];
@@ -22,7 +24,16 @@ async function namespace(db:Connection,req:CreateRequest) {
   // Partial revokes invalidate a positive-grants-only proof. Hidden or generated
   // keys can make a successful CREATE silently differ from the reviewed definition.
   requireValid(String(info.partial)==='0' && String(info.visible_pk)==='1');
-  if (req.action!=='source' && !req.definition.primaryKey.length) requireValid(String(info.automatic_pk)==='0');
+  if (req.action!=='source') {
+    // A warning about a shortened index can arrive after the implicit commit.
+    // Recheck the actual CREATE session even when the preview was strict.
+    const modes=typeof info.sql_modes==='string'?info.sql_modes.split(','):[];
+    requireValid((modes.includes('STRICT_ALL_TABLES') || modes.includes('STRICT_TRANS_TABLES')) &&
+      String(info.innodb_strict)==='1');
+    if (!req.definition.primaryKey.length) {
+      requireValid(String(info.automatic_pk)==='0' && String(info.require_pk)==='0');
+    }
+  }
   if (Number(info.fold)===1) requireValid(table.toLowerCase()===table);
   const rights=await read(db,
     "WITH principals(grantee) AS (SELECT CONCAT(QUOTE(LEFT(CURRENT_USER(),CHAR_LENGTH(CURRENT_USER())-" +
