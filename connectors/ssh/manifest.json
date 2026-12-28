@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.ssh",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "name": "SSH/SFTP",
   "description": "通过 SSH 连接服务器，使用终端和 SFTP 文件管理。",
   "author": "ConnBase",
@@ -19,7 +19,8 @@
         "transport": "ssh",
         "accentColor": "#A855F7",
         "capabilities": [
-          "ssh.tunnel"
+          "ssh.tunnel",
+          "ssh.shared-tunnel"
         ],
         "defaults": {
           "username": "root"
