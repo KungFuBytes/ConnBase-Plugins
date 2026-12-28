@@ -30,11 +30,11 @@ MySQL 连接器提供 mysql.binlog.read 能力，Binlog 需要匹配的 MySQL �
 
 ## 开发
 
-安装 Node.js 24、pnpm 12.29.0 和 tar。首次准备时从客户端发行页获取锁定的 SDK 1.3.0，校验后解压到 sdk 目录。SDK 和插件产物不提交。项目不需要客户端源码、后台服务或真实数据库密码。
+安装 Node.js 24、pnpm 12.29.0。首次准备时从客户端发行页获取锁定的 SDK 1.3.0，校验后解压到 sdk 目录。SDK 和插件产物不提交。项目不需要客户端源码、后台服务或真实数据库密码。
 
 ~~~sh
-pnpm setup:sdk
 pnpm install --frozen-lockfile
+pnpm setup:sdk
 pnpm typecheck
 pnpm test
 pnpm build:plugins --only binlog

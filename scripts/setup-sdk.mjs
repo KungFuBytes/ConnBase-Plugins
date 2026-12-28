@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { x as extract } from 'tar';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +32,8 @@ try {
   const dir = join(stage,'sdk');
   mkdirSync(dir);
   writeFileSync(archive, await download());
-  execFileSync('tar',['-xzf',archive,'-C',dir],{windowsHide:true});
+  // Windows' system tar may reject UTF-8 names under non-Chinese system locales.
+  await extract({ file: archive, cwd: dir, strict: true });
   assert.equal(JSON.parse(readFileSync(join(dir,'package.json'),'utf8')).version, version);
   const files = path => readdirSync(path, {recursive:true}).sort().map(name => {
     const item = join(path,name);
