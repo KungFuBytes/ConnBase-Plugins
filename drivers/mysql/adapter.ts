@@ -296,6 +296,10 @@ export class MysqlAdapter implements SqlAdapter {
       let fields: string[] = [];
       query.on('fields', cols => { fields = Array.isArray(cols) ? cols.map(c => c.name) : []; });
       const rows = query.stream({highWaterMark:16});
+      // mysql2 reports handshake and idle failures on the connection itself.
+      // Forward these into the iterator, including errors before the first row.
+      db.on('error',error => { rows.destroy(error); });
+      db.on('end',()=>{ if (!rows.readableEnded) rows.destroy(Error('来源会话意外断开。')); });
       const stop = () => rows.destroy(new Error('已取消读取。'));
       signal.addEventListener('abort',stop,{once:true});
       try {
@@ -314,7 +318,10 @@ export class MysqlAdapter implements SqlAdapter {
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => withCancellation(this.running,parent,async signal => {
     this.ensurePool();
     if (this.readOnly) throw Error('只读连接不能写入。');
-    const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false});
+    const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false,jsonStrings:true});
+    let lost = false;
+    db.on('error',()=>{lost=true;});
+    db.on('end',()=>{lost=true;});
     const cancel = () => db.destroy();
     signal.addEventListener('abort',cancel,{once:true});
     try {
@@ -328,6 +335,10 @@ export class MysqlAdapter implements SqlAdapter {
       if (meta.length !== 1 || meta[0].ENGINE !== 'InnoDB' || meta[0].TABLE_TYPE !== 'BASE TABLE') {
         throw Error('仅支持 InnoDB 基表。');
       }
+      const [triggers] = await db.execute<RowDataPacket[]>(
+        'SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',
+        [req.database,req.table]);
+      if (triggers.length) throw Error('不支持带触发器的目标表。');
       const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
       verifyFields(indexes.filter(r => r.Key_name === 'PRIMARY').map(r => String(r.Column_name)).sort(),[...req.keys].sort());
       await produce(verifiedBatches('mysql',req,async (sql,args) => {
@@ -339,6 +350,7 @@ export class MysqlAdapter implements SqlAdapter {
         return rows;
       },signal));
       signal.throwIfAborted();
+      if (lost) throw Error('目标会话意外断开。');
       signal.removeEventListener('abort',cancel);
       try { await db.query({sql:'COMMIT',timeout:15000}); }
       catch { throw Error('提交结果未知，请先核对目标表。'); }

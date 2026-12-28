@@ -144,6 +144,9 @@ export class SqliteAdapter implements SqlAdapter {
     try {
       db.run('PRAGMA foreign_keys=ON');
       db.run('BEGIN');
+      const hooks=db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1",[req.table]);
+      try { if (hooks.step()) throw Error('不支持带触发器的目标表。'); }
+      finally { hooks.free(); }
       const pk = db.exec('PRAGMA table_info('+quoteIdent(req.table,'sqlite')+')')[0];
       verifyFields((pk?.values ?? []).filter(r=>Number(r[5])>0).map(r=>String(r[1])).sort(),[...req.keys].sort());
       await produce(verifiedBatches('sqlite',req,async (sql,args) => {

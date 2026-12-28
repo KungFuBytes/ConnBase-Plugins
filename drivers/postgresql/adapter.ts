@@ -25,7 +25,15 @@ import {
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { ManualSessions } from '../manualTransaction';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
-import { Client, Pool, type PoolConfig } from 'pg';
+import { Client, Pool, types, type PoolConfig } from 'pg';
+
+// JSON null is not SQL NULL. The default JSON/Date parsers also round large
+// decimals and fractional seconds. Preserve server text on these cursors only.
+const transferTypes = {
+  getTypeParser: ((oid: number, format?: 'text'|'binary') =>
+    format!=='binary' && [114,3802,1082,1114,1184].includes(oid)
+      ? (text:string)=>text : types.getTypeParser(oid,format)) as typeof types.getTypeParser,
+};
 
 export class PostgresAdapter implements SqlAdapter {
   readonly capabilities: Readonly<Record<string, unknown>>;
@@ -89,7 +97,7 @@ export class PostgresAdapter implements SqlAdapter {
     await db.query('DECLARE cb_source NO SCROLL CURSOR FOR '+req.sql);
     for (;;) {
       signal.throwIfAborted();
-      const batch = await db.query({ text:'FETCH FORWARD 128 FROM cb_source', rowMode:'array' });
+      const batch = await db.query({ text:'FETCH FORWARD 128 FROM cb_source', rowMode:'array',types:transferTypes });
       verifyFields(batch.fields.map(f=>f.name),req.fields);
       await consumeRows(batch.rows,req.fields,push,signal);
       if (batch.rows.length < 128) return;
@@ -99,6 +107,10 @@ export class PostgresAdapter implements SqlAdapter {
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.transferSession(req.database,parent,false,async (db,signal) => {
     const target = qualifyTable(req.table,'postgresql',req.database,req.schema);
     await db.query('LOCK TABLE '+target+' IN ROW EXCLUSIVE MODE');
+    const hooks=await db.query(
+      'SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal '+
+      'UNION ALL SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class=$1::regclass LIMIT 1',[target]);
+    if (hooks.rows.length) throw Error('不支持带触发器或重写规则的目标表。');
     const pk = await db.query(
       "SELECT a.attname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indrelid=c.oid "+
       "JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=ANY(i.indkey) "+
@@ -106,7 +118,7 @@ export class PostgresAdapter implements SqlAdapter {
     verifyFields(pk.rows.map(r=>String(r.attname)).sort(),[...req.keys].sort());
     await produce(verifiedBatches('postgresql',req,
       async (text,values) => (await db.query({text,values})).rowCount ?? -1,
-      async (text,values) => (await db.query({text,values,rowMode:'array'})).rows,signal));
+      async (text,values) => (await db.query({text,values,rowMode:'array',types:transferTypes})).rows,signal));
   });
 
   private connectionOptions(database: string, control = false): PoolConfig {
