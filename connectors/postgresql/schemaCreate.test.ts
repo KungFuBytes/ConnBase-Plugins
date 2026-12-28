@@ -13,8 +13,12 @@ const definition: CreateDefinition = {
     { name: 'sku', type: 'text', nullable: false, defaultValue: null },
     { name: 'amount', type: 'numeric(12,2)', nullable: true, defaultValue: null },
   ],
-  primaryKey: ['sku','tenant'], indexes: [], uniqueConstraints: [],
+  primaryKey: ['sku','tenant'], indexes: [], uniqueConstraints: [], foreignKeys: [],
 };
+const child: CreateDefinition = { ...definition, foreignKeys: [
+  { name: 'FK_catalog', columns: ['sku','tenant'], table: 'catalog', references: ['sku','tenant'],
+    onDelete: 'CASCADE', onUpdate: 'RESTRICT' },
+] };
 const indexed: CreateDefinition = { ...definition, indexes: [
   { name: 'BySku', columns: ['sku','amount'], unique: false },
   { name: 'by_amount', columns: ['amount','tenant'], unique: false },
@@ -38,16 +42,24 @@ function fixture(readOnly = false) {
   const controller = new AbortController();
   const state = { occupied: false, namespace: 20, noKey: false, special: false, extraIndex: false,
     columns: definition.columns, defaults: new Map<string,string>(),
+    foreignKeys: [] as CreateDefinition['foreignKeys'], canReference: true, invalidForeign: false,
+    specialParentKey: false, missingParts: false,
+    parentOid: 31, changedParent: false, populatedParent: false,
     ordinary: [] as CreateDefinition['indexes'], backed: [] as string[],
     taken: '', indexTrigger: false, indexError: '', reverseColumns: false, notedIndex: false, unique: false,
     cancelAfterIndex: false, extensionIndex: false, nullsNotDistinct: false, deferrable: false,
     failCommit: false, changeAfterCreate: false, nonempty: false, wrongType: false, nativeError: false };
   const seen: string[] = [];
+  let table = scope.table;
   const connected = vi.spyOn(pg.Client.prototype, 'connect').mockResolvedValue(undefined);
   const closed = vi.spyOn(pg.Client.prototype, 'end').mockResolvedValue(undefined);
   vi.spyOn(pg.Client.prototype, 'query').mockImplementation(async (...args: unknown[]) => {
     const text: string = typeof args[0] === 'string' ? args[0] : (args[0] as {text:string}).text;
     seen.push(text);
+    if (text.startsWith('LOCK TABLE ONLY')) table = text.split('"')[3];
+    const parent = table !== scope.table;
+    const oid = table === 'catalog' ? state.parentOid : table === 'inventory' ? 32 : 30;
+    const foreign = parent ? [] : state.foreignKeys;
     if (text.includes('FROM pg_catalog.pg_database d')) {
       const [, , , names, createsIndexes] = args[1] as [string, string, string, string[], boolean];
       if (state.indexTrigger && createsIndexes && text.includes("'CREATE INDEX'=ANY(evttags)")) return { rows: [] };
@@ -74,13 +86,15 @@ function fixture(readOnly = false) {
       const unsupported = state.special || dependency ||
         (state.deferrable && text.includes('c.condeferrable')) ||
         (state.nullsNotDistinct && text.includes("to_jsonb(i)->>'indnullsnotdistinct'"));
-      return { rows: unsupported ? [] : [{ oid: 30, unique_constraints: state.backed }] };
+      return { rows: unsupported ? [] : [{ oid, unique_constraints: state.backed, can_reference: state.canReference,
+        foreign_count: foreign.length }] };
     }
-    if (text.includes('FROM pg_class t')) return { rows: [{ dbid: 2, namespace: state.namespace, oid: 30 }] };
+    if (text.includes('FROM pg_class t')) return { rows: [{ dbid: 2, namespace: state.namespace, oid }] };
     if (text.includes('FROM pg_attribute a JOIN pg_type')) return { rows: state.columns.map(c => ({
       attname: c.name, type: state.wrongType && c.name === 'amount' ? 'text' : c.type,
       pk: !state.noKey && definition.primaryKey.includes(c.name),
-      def: state.defaults.get(c.name) ?? null, attnotnull: !c.nullable, comment: null,
+      def: parent && state.changedParent && c.name === 'amount' ? '1.00' : state.defaults.get(c.name) ?? null,
+      attnotnull: !c.nullable, comment: null,
     })) };
     if (text.includes('FROM pg_index i JOIN')) return { rows: [
       ...state.ordinary.map(({name, columns, unique}) => ({
@@ -88,10 +102,20 @@ function fixture(readOnly = false) {
         names: state.reverseColumns ? [...columns].reverse() : columns,
         plain: !unique && !state.unique, comment: state.notedIndex ? 'metadata' : null,
       })),
-      ...(state.noKey ? [] : [{ relname: 'items_pkey', indisprimary: true, indisunique: true, names: ['sku','tenant'] }]),
+      ...(state.noKey ? [] : [{ relname: table + '_pkey', indisprimary: true, indisunique: true, names: ['sku','tenant'] }]),
       ...(state.extraIndex ? [{ relname: 'extra', indisprimary: false, indisunique: false, names: ['amount'] }] : []),
     ] };
-    if (text.startsWith('SELECT 1 FROM ONLY ')) return { rows: state.nonempty ? [{ count: 1 }] : [] };
+    if (text.includes('FROM pg_constraint con')) return { rows: state.missingParts ? [] : foreign.flatMap(f => f.columns.map((column,i) => ({
+      conname: f.name, contype: 'f', conrelid: oid, column_name: column, ref_col: f.references[i],
+      ref_table: f.table, ref_schema: scope.schema,
+    }))) };
+    if (text.includes('FROM pg_catalog.pg_constraint fk')) {
+      const codes = { 'NO ACTION': 'a', RESTRICT: 'r', CASCADE: 'c', 'SET NULL': 'n', 'SET DEFAULT': 'd' };
+      const badKey = state.specialParentKey && text.includes('opcdefault') && text.includes('idx.indclass');
+      return { rows: foreign.map(f => ({ conname: f.name, confdeltype: codes[f.onDelete],
+        confupdtype: codes[f.onUpdate], relname: f.table, width: f.columns.length, supported: !state.invalidForeign && !badKey })) };
+    }
+    if (text.startsWith('SELECT 1 FROM ONLY ')) return { rows: (parent ? state.populatedParent : state.nonempty) ? [{ count: 1 }] : [] };
     if (text === 'COMMIT' && state.failCommit) throw Error('private connection details');
     return { rows: [], command: text.split(' ')[0] };
   });
@@ -102,7 +126,7 @@ function fixture(readOnly = false) {
     const probe = await run({ ...scope, action: 'probe', definition: input }, signal);
     if (probe.kind !== 'missing') throw Error('Missing namespace proof');
     return { ...scope, action: 'create' as const, sql: probe.sql, indexSql: probe.indexSql,
-      expected: probe.identity, definition: input };
+      expected: probe.identity, definition: input, parents: [] };
   };
   return { db, state, seen, connected, closed, run, signal, controller, source, plan };
 }
@@ -110,6 +134,98 @@ function fixture(readOnly = false) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('PostgreSQL missing-table creation', () => {
+  it('reads named outgoing constraints in name order without reordering the column pairs', async () => {
+    const f = fixture(true);
+    const self = { ...child.foreignKeys[0], name:'parent_sku', table:scope.table, onDelete:'NO ACTION' as const };
+    f.state.foreignKeys = [self, ...child.foreignKeys];
+    expect(await f.source()).toMatchObject({ definition: { ...child, foreignKeys: [...child.foreignKeys, self] } });
+    expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
+  });
+
+  it('probes without a parent, then locks and verifies each external parent before creating a child', async () => {
+    const f = fixture();
+    const plan = await f.plan(child);
+    expect(plan.sql).toContain('CONSTRAINT "FK_catalog" FOREIGN KEY ("sku", "tenant") ' +
+      'REFERENCES "audit"."catalog" ("sku", "tenant") ON DELETE CASCADE ON UPDATE RESTRICT');
+    expect(f.seen.some(s => s.startsWith('LOCK TABLE'))).toBe(false);
+    const parent = await f.run({ ...scope, table:'catalog', action:'source' },f.signal);
+    if (parent.kind !== 'source') throw Error('Missing parent');
+    f.state.foreignKeys = child.foreignKeys;
+    const approval = { ...plan, parents:[{ table:'catalog', identity:parent.identity, definition:parent.definition }] };
+    expect(await f.run(approval, f.signal)).toMatchObject({kind:'created',definition:child,rows:0});
+    const transaction = f.seen.slice(f.seen.lastIndexOf('BEGIN'));
+    const lock = 'LOCK TABLE ONLY "audit"."catalog" IN ACCESS EXCLUSIVE MODE';
+    expect(transaction.slice(0,transaction.indexOf(plan.sql))).toContain(lock);
+    expect(transaction.at(-1)).toBe('COMMIT');
+  });
+
+  it.each(['identity','definition','references','rows'] as const)(
+    'refuses a stale or unauthorized parent before DDL (%s)', async fault => {
+      const f = fixture();
+      const plan = await f.plan(child);
+      const parent = await f.run({ ...scope, table:'catalog', action:'source' }, f.signal);
+      if (parent.kind !== 'source') throw Error('Missing parent');
+      f.state.foreignKeys = child.foreignKeys;
+      if (fault === 'identity') f.state.parentOid++;
+      if (fault === 'definition') f.state.changedParent = true;
+      if (fault === 'references') f.state.canReference = false;
+      if (fault === 'rows') f.state.populatedParent = true;
+      await expect(f.run({ ...plan, parents:[{table:'catalog',identity:parent.identity,definition}] },f.signal)).rejects.toThrow();
+      expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
+      expect(f.seen.at(-1)).toBe('ROLLBACK');
+    });
+
+  it('requires no external approval for self-references and rolls back if enforcement cannot be proved', async () => {
+    const f = fixture();
+    const self = { ...child.foreignKeys[0], table:scope.table };
+    f.state.foreignKeys = [self];
+    const plan = await f.plan({ ...child, foreignKeys:[self] });
+    f.state.invalidForeign = true;
+    await expect(f.source()).rejects.toThrow();
+    await expect(f.run(plan,f.signal)).rejects.toThrow();
+    expect(f.seen.filter(s => s.startsWith('CREATE '))).toEqual([plan.sql]);
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('rejects incomplete key pairs and a nondefault parent operator class at source inspection', async () => {
+    const f = fixture(true);
+    f.state.foreignKeys = child.foreignKeys;
+    f.state.missingParts = true;
+    await expect(f.source()).rejects.toThrow();
+    f.state.missingParts = false;
+    f.state.specialParentKey = true;
+    await expect(f.source()).rejects.toThrow();
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('locks external parents only once in first appearance order, rejecting missing, duplicate or reordered proofs', async () => {
+    const f = fixture();
+    const key = child.foreignKeys[0];
+    const foreignKeys: CreateDefinition['foreignKeys'] = [
+      {...key,name:'A',table:'inventory',onDelete:'SET NULL'},
+      {...key,name:'B',table:'catalog',onUpdate:'SET DEFAULT'},
+      {...key,name:'C',table:'inventory',onDelete:'NO ACTION'},
+    ];
+    f.state.foreignKeys = foreignKeys;
+    const plan = await f.plan({...child,foreignKeys});
+    const parents = [];
+    for (const table of ['inventory','catalog']) {
+      const result = await f.run({ ...scope, table, action:'source' },f.signal);
+      if (result.kind !== 'source') throw Error('Missing parent');
+      parents.push({table,identity:result.identity,definition:result.definition});
+    }
+    for (const invalid of [[], [parents[0]], [...parents,parents[0]], [...parents].reverse()]) {
+      await expect(f.run({...plan,parents:invalid},f.signal)).rejects.toThrow();
+    }
+    expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
+    expect(await f.run({...plan,parents},f.signal)).toMatchObject({kind:'created',definition:{foreignKeys}});
+    const transaction = f.seen.slice(f.seen.lastIndexOf('BEGIN'));
+    expect(transaction.slice(0,transaction.indexOf(plan.sql)).filter(s=>s.startsWith('LOCK TABLE'))).toEqual([
+      'LOCK TABLE ONLY "audit"."inventory" IN ACCESS EXCLUSIVE MODE',
+      'LOCK TABLE ONLY "audit"."catalog" IN ACCESS EXCLUSIVE MODE',
+    ]);
+  });
+
   it('decodes only typed constant defaults and replays apostrophes and backslashes literally', async () => {
     const f = fixture();
     const defaults: CreateDefinition = { ...definition, columns: [
@@ -177,7 +293,7 @@ describe('PostgreSQL missing-table creation', () => {
     f.state.noKey = true;
     expect(await f.source()).toMatchObject({ definition: { ...definition, primaryKey: [] } });
     await expect(f.plan()).rejects.toThrow(/只读/);
-    await expect(f.run({ ...scope, action: 'create', definition, expected: '0'.repeat(64), sql: '', indexSql: [] },
+    await expect(f.run({ ...scope, action: 'create', definition, expected: '0'.repeat(64), sql: '', indexSql: [], parents: [] },
       f.signal)).rejects.toThrow(/只读/);
     expect(f.seen).toContain('LOCK TABLE ONLY "audit"."items" IN ACCESS SHARE MODE');
     expect(f.seen).not.toContain('BEGIN');
@@ -305,6 +421,13 @@ describe('PostgreSQL missing-table creation', () => {
     await expect(f.plan({ columns, primaryKey } as CreateDefinition)).rejects.toThrow();
     const { uniqueConstraints: _, ...oldDefinition } = definition;
     await expect(f.plan(oldDefinition as CreateDefinition)).rejects.toThrow();
+    const { foreignKeys: _fk, ...withoutForeignKeys } = definition;
+    await expect(f.plan(withoutForeignKeys as CreateDefinition)).rejects.toThrow();
+    const key = child.foreignKeys[0];
+    for (const foreignKeys of [[{...key,name:null}],[{...key,name:'items_pkey'}],[{...key,table:'bad.schema'}],
+      [{...key,references:['sku']}],[{...key,onDelete:'CASCADE; SELECT 1'}],[key,key]]) {
+      await expect(f.plan({...definition, foreignKeys} as CreateDefinition)).rejects.toThrow();
+    }
     const oldColumns = columns.map(({name,type,nullable}) => ({name,type,nullable}));
     await expect(f.plan({ ...definition, columns: oldColumns } as CreateDefinition)).rejects.toThrow();
     for (const uniqueConstraints of [
@@ -324,6 +447,8 @@ describe('PostgreSQL missing-table creation', () => {
     expect(f.connected).not.toHaveBeenCalled();
     const { indexSql: _index, ...legacy } = await f.plan();
     await expect(f.run(legacy as never, f.signal)).rejects.toThrow();
+    const { parents: _parents, ...withoutParents } = await f.plan();
+    await expect(f.run(withoutParents as never, f.signal)).rejects.toThrow();
     expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
   });
 

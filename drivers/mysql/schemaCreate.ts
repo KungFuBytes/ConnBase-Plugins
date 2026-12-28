@@ -2,7 +2,7 @@ import {isDeepStrictEqual} from 'node:util';
 import mysql,{type Connection,type ConnectionOptions,type ResultSetHeader,type RowDataPacket} from 'mysql2/promise';
 import {qualifyTable,quoteIdent} from '../../sdk/driver';
 import {schemaDigest} from '../schemaSession';
-import {createStatements,type CreateDefault,type CreateDefinition,type CreateRequest,type CreateResult} from '../schemaCreate';
+import {createStatements,type CreateDefault,type CreateDefinition,type CreateForeignKey,type CreateRequest,type CreateResult} from '../schemaCreate';
 
 const unavailable='无法核实 MySQL 对象、权限或完整建表定义。';
 const unknown='提交结果未知，请先核对目标表，勿重复创建。';
@@ -16,7 +16,7 @@ async function namespace(db:Connection,req:CreateRequest) {
   const scope=await read(db,'SELECT @@server_uuid AS server_id,SCHEMA_NAME AS db_name,@@lower_case_table_names AS fold,'+
     '@@GLOBAL.partial_revokes AS partial,@@SESSION.sql_generate_invisible_primary_key AS automatic_pk,'+
     '@@SESSION.sql_mode AS sql_modes,@@SESSION.innodb_strict_mode AS innodb_strict,'+
-    '@@SESSION.sql_require_primary_key AS require_pk,'+
+    '@@SESSION.sql_require_primary_key AS require_pk,@@SESSION.foreign_key_checks AS foreign_checks,'+
     '@@SESSION.show_gipk_in_create_table_and_information_schema AS visible_pk '+
     'FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?',[database]);
   const info=scope[0];
@@ -29,7 +29,7 @@ async function namespace(db:Connection,req:CreateRequest) {
     // Recheck the actual CREATE session even when the preview was strict.
     const modes=typeof info.sql_modes==='string'?info.sql_modes.split(','):[];
     requireValid((modes.includes('STRICT_ALL_TABLES') || modes.includes('STRICT_TRANS_TABLES')) &&
-      String(info.innodb_strict)==='1');
+      String(info.innodb_strict)==='1' && String(info.foreign_checks)==='1');
     if (!req.definition.primaryKey.length) {
       requireValid(String(info.automatic_pk)==='0' && String(info.require_pk)==='0');
     }
@@ -43,7 +43,12 @@ async function namespace(db:Connection,req:CreateRequest) {
     'UNION ALL SELECT GRANTEE,PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE TABLE_SCHEMA=?) '+
     'SELECT r.PRIVILEGE_TYPE AS privilege FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee',
     [database]);
-  requireValid(['SELECT','TRIGGER',...(req.action==='source'?[]:['CREATE'])].every(p=>rights.some(r=>r.privilege===p)));
+  const required=['SELECT','TRIGGER'];
+  if(req.action!=='source'){
+    required.push('CREATE');
+    if(req.definition.foreignKeys.length) required.push('REFERENCES');
+  }
+  requireValid(required.every(p=>rights.some(r=>r.privilege===p)));
   return info;
 }
 
@@ -73,6 +78,12 @@ async function missing(db:Connection,req:Exclude<CreateRequest,{action:'source'}
   requireValid(!(await read(db,'SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS '+
     'WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? LIMIT 1',[database,table])).length);
   const {sql,indexSql}=inlineKeys(req,definition);
+  // Foreign key names share the entire schema namespace. The referenced
+  // tables may still be absent when previewing a multi-table deployment.
+  const names=definition.foreignKeys.map(fk=>fk.name!);
+  if(names.length) requireValid(!(await read(db,'SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS '+
+    'WHERE CONSTRAINT_SCHEMA=? AND CONSTRAINT_NAME IN ('+names.map(()=>'?').join(',')+') LIMIT 1',
+    [database,...names])).length);
   return {kind:'missing' as const,identity:schemaDigest('missing','mysql',ns,database,table,sql,indexSql),sql,indexSql};
 }
 
@@ -86,12 +97,54 @@ function catalogDefault(type:string,value:unknown):CreateDefault|null {
   return {kind:'number',value};
 }
 
-async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
+async function outgoingKeys(db:Connection,database:string,table:string) {
+  // Only outgoing keys belong to this definition. Joining on the name alone
+  // would also match an ordinary UNIQUE constraint with the same name.
+  const rows=await read(db,'SELECT k.CONSTRAINT_SCHEMA,k.TABLE_SCHEMA,k.TABLE_NAME,k.CONSTRAINT_NAME,k.COLUMN_NAME,'+
+    'k.ORDINAL_POSITION,k.POSITION_IN_UNIQUE_CONSTRAINT,k.REFERENCED_TABLE_SCHEMA,k.REFERENCED_TABLE_NAME,'+
+    'k.REFERENCED_COLUMN_NAME,r.UNIQUE_CONSTRAINT_SCHEMA,r.UNIQUE_CONSTRAINT_NAME,r.REFERENCED_TABLE_NAME AS PARENT_NAME,'+
+    'r.MATCH_OPTION,r.UPDATE_RULE,r.DELETE_RULE,t.ENFORCED FROM information_schema.REFERENTIAL_CONSTRAINTS r '+
+    'JOIN information_schema.KEY_COLUMN_USAGE k USING(CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_NAME) '+
+    'JOIN information_schema.TABLE_CONSTRAINTS t USING(CONSTRAINT_SCHEMA,CONSTRAINT_NAME,TABLE_NAME) '+
+    "WHERE r.CONSTRAINT_SCHEMA=? AND r.TABLE_NAME=? AND t.CONSTRAINT_TYPE='FOREIGN KEY' "+
+    'AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY BINARY k.CONSTRAINT_NAME,k.ORDINAL_POSITION',[database,table]);
+  const groups=new Map<string,{fk:CreateForeignKey;parentKey:string}>();
+  for(const row of rows) {
+    const name=row.CONSTRAINT_NAME;
+    const previous=groups.get(name);
+    const fk:CreateForeignKey=previous?.fk??{name,table:row.REFERENCED_TABLE_NAME,columns:[],references:[],
+      onDelete:row.DELETE_RULE,onUpdate:row.UPDATE_RULE};
+    const position=String(fk.columns.length+1);
+    requireValid(row.CONSTRAINT_SCHEMA===database && row.TABLE_SCHEMA===database && row.TABLE_NAME===table &&
+      row.REFERENCED_TABLE_SCHEMA===database && row.UNIQUE_CONSTRAINT_SCHEMA===database &&
+      typeof row.UNIQUE_CONSTRAINT_NAME==='string' && row.UNIQUE_CONSTRAINT_NAME.length>0 &&
+      (!previous || previous.parentKey===row.UNIQUE_CONSTRAINT_NAME) &&
+      typeof name==='string' && row.MATCH_OPTION==='NONE' && row.ENFORCED==='YES' &&
+      fk.table===row.PARENT_NAME && fk.table===row.REFERENCED_TABLE_NAME &&
+      fk.onDelete===row.DELETE_RULE && fk.onUpdate===row.UPDATE_RULE &&
+      String(row.ORDINAL_POSITION)===position && String(row.POSITION_IN_UNIQUE_CONSTRAINT)===position);
+    fk.columns.push(row.COLUMN_NAME);
+    fk.references.push(row.REFERENCED_COLUMN_NAME);
+    groups.set(name,{fk,parentKey:row.UNIQUE_CONSTRAINT_NAME});
+  }
+  return [...groups.keys()].sort().map(name=>groups.get(name)!.fk);
+}
+
+// SHOW CREATE omits the current schema and the default NO ACTION clauses.
+// It retains explicit RESTRICT, even though InnoDB enforces the same policy.
+function shownForeignKey(fk:CreateForeignKey) {
+  const q=(name:string)=>quoteIdent(name,'mysql');
+  return 'CONSTRAINT '+q(fk.name!)+' FOREIGN KEY ('+fk.columns.map(q).join(', ')+') REFERENCES '+
+    q(fk.table)+' ('+fk.references.map(q).join(', ')+')'+
+    (fk.onDelete==='NO ACTION'?'':' ON DELETE '+fk.onDelete)+
+    (fk.onUpdate==='NO ACTION'?'':' ON UPDATE '+fk.onUpdate);
+}
+
+async function inspectLocked(db:Connection,req:CreateRequest,empty:boolean) {
   const {database,table}=req;
   const qualified=qualifyTable(table,'mysql',database);
   const q=(name:string)=>quoteIdent(name,'mysql');
   const args=[database,table];
-  await db.query('START TRANSACTION READ ONLY');
   // Hold a metadata lock while reading every catalog and the canonical SHOW CREATE text.
   const [rows]=await db.query<RowDataPacket[]>('SELECT 1 FROM '+qualified+' LIMIT '+(empty?'1':'0'));
   requireValid(!rows.length);
@@ -149,7 +202,8 @@ async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
   const ordinary=[...groups.values()].filter(index=>!index.unique)
     .sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
   const indexes=[...unique,...ordinary];
-  const definition:CreateDefinition={columns,primaryKey,indexes,uniqueConstraints:[],mysql};
+  const foreignKeys=await outgoingKeys(db,database,table);
+  const definition:CreateDefinition={columns,primaryKey,indexes,uniqueConstraints:[],foreignKeys,mysql};
   const statements=inlineKeys(req,definition);
   const lines=actual.split('\n');
   const parts=columns.map((c,i)=>{
@@ -163,12 +217,26 @@ async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
   });
   if (primaryKey.length) parts.push('PRIMARY KEY ('+primaryKey.map(q).join(',')+')');
   parts.push(...ordered.map(i=>i.clause));
+  const constraints=foreignKeys.map(fk=>{
+    const clause=shownForeignKey(fk);
+    const position=actual.indexOf('\n  '+clause);
+    requireValid(position>=0);
+    return {clause,position};
+  }).sort((a,b)=>a.position-b.position);
+  parts.push(...constraints.map(c=>c.clause));
   const expected='CREATE TABLE '+q(table)+' (\n  '+parts.join(',\n  ')+'\n) ENGINE=InnoDB DEFAULT CHARSET='+mysql.charset;
   requireValid(actual===expected || actual===expected+' COLLATE='+mysql.collation);
   const identity=schemaDigest('mysql',info.server_id,database,table);
   const revision=schemaDigest(identity,definition,actual,statements);
-  await db.rollback();
   return {identity,revision,definition};
+}
+
+async function verifyParents(db:Connection,req:Extract<CreateRequest,{action:'create'}>) {
+  for(const parent of req.parents) {
+    // Parents are fresh targets from this deployment, unlike the source tables.
+    const actual=await inspectLocked(db,{action:'source',database:req.database,table:parent.table},true);
+    requireValid(parent.identity===actual.identity && isDeepStrictEqual(parent.definition,actual.definition));
+  }
 }
 
 export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequest,signal:AbortSignal):Promise<CreateResult> {
@@ -184,7 +252,9 @@ export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequ
     signal.throwIfAborted();
     await db.query('SET SESSION lock_wait_timeout=10, SESSION sql_quote_show_create=1');
     if (req.action==='source') {
-      const source=await inspect(db,req,false);
+      await db.query('START TRANSACTION READ ONLY');
+      const source=await inspectLocked(db,req,false);
+      await db.rollback();
       signal.throwIfAborted();
       return {kind:'source',...source};
     }
@@ -193,10 +263,22 @@ export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequ
     signal.throwIfAborted();
     if (req.action==='probe') return proof;
     requireValid(req.expected===proof.identity && req.sql===proof.sql && isDeepStrictEqual(req.indexSql,proof.indexSql));
+    // CREATE implicitly commits. Check the whole parent set on both sides of
+    // that boundary and never report success if the second read is ambiguous.
+    if(req.parents.length){
+      await db.query('START TRANSACTION READ ONLY');
+      await verifyParents(db,req);
+      await db.rollback();
+      requireValid(!lost);
+      signal.throwIfAborted();
+    }
     submitted=true;
     const [result]=await db.query<ResultSetHeader>({sql:proof.sql,timeout:30000});
     requireValid(!lost && result.warningStatus===0);
-    const after=await inspect(db,req,true);
+    await db.query('START TRANSACTION READ ONLY');
+    const after=await inspectLocked(db,req,true);
+    await verifyParents(db,req);
+    await db.rollback();
     requireValid(!lost && isDeepStrictEqual(after.definition,req.definition));
     signal.throwIfAborted();
     return {kind:'created',identity:after.identity,definition:after.definition,rows:0};

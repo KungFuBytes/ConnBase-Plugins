@@ -72,7 +72,7 @@ export function inspectSqliteDetails(db: Database, database: string, table: stri
   const identity = schemaDigest('sqlite', storage, table, entry.rootpage);
   const inspection: SchemaInspection = { structure, identity, revision: schemaDigest(identity, info, catalog, raw, foreign, metadata),
     addableColumns, addableIndexes };
-  return { inspection, keys, rawDdl: ddl };
+  return { inspection, keys, rawDdl: ddl, foreign };
 }
 
 export function verifyIndexOwners(db: Database, table: string, indexes: string[]) {

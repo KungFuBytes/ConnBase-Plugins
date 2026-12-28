@@ -17,7 +17,10 @@ const signal = new AbortController().signal;
 const simple: CreateDefinition = { columns: [
   { name: 'id', type: 'INTEGER', nullable: true, defaultValue: null },
   { name: 'label', type: 'TEXT', nullable: true, defaultValue: null },
-], primaryKey: ['id'], uniqueConstraints: [], indexes: [] };
+], primaryKey: ['id'], uniqueConstraints: [], indexes: [], foreignKeys: [] };
+const related: CreateDefinition = { ...simple, foreignKeys: [
+  {name:null, columns:['id'], table:'parent', references:['id'], onDelete:'CASCADE', onUpdate:'NO ACTION'},
+] };
 const indexed: CreateDefinition = { ...simple, indexes: [
   { name: 'Z_label', columns: ['label'], unique: false },
   { name: 'a_composite', columns: ['label', 'id'], unique: false },
@@ -30,16 +33,257 @@ async function fixture(filePath = ':memory:', readOnly = false) {
   const create = adapter.capabilities['sql.schema-create'] as SqlSchemaCreate;
   const session = adapter.capabilities['sql.schema-session'] as SqlSchemaSession;
   const source = (table: string) => create({ action: 'source', database: 'main', table }, signal);
+  async function proof(table: string) {
+    const observed = await source(table);
+    if (observed.kind !== 'source') throw Error('Missing source');
+    return {table,identity:observed.identity,definition:observed.definition};
+  }
   async function plan(table: string, definition = simple) {
     const target = { database: 'main', table, definition };
     const result = await create({ action: 'probe', ...target }, signal);
     if (result.kind !== 'missing') throw Error('Missing probe result');
-    return { action: 'create' as const, ...target, expected: result.identity, sql: result.sql, indexSql: result.indexSql };
+    return { action: 'create' as const, ...target, expected: result.identity, sql: result.sql, indexSql: result.indexSql, parents: [] };
   }
-  return { adapter, native, source, plan, session, create, close: () => adapter.disconnect() };
+  async function createParent(table: string, definition = simple) {
+    const made = await create(await plan(table,definition),signal);
+    if (made.kind !== 'created') throw Error('Missing parent');
+    return {table,identity:made.identity,definition:made.definition};
+  }
+  return { adapter, native, source, proof, plan, session, create, createParent, close: () => adapter.disconnect() };
 }
 
 describe('SQLite missing table deployment', () => {
+  it('rejects an empty replacement parent even when SQLite reuses its root page and exact DDL', async () => {
+    const db = await fixture();
+    try {
+      const ddl = (await db.plan('parent')).sql;
+      const page = () => db.native().exec("SELECT rootpage FROM main.sqlite_schema WHERE name='parent'")[0].values[0][0];
+      const inspect = async () => {
+        let identity = '';
+        await db.session({database:'main',table:'parent',write:false},async session => {
+          identity = (await session.inspect()).identity;
+        },signal);
+        return identity;
+      };
+      const old = await db.createParent('parent');
+      const originalPage = page(), originalSession = await inspect();
+      const plan = await db.plan('planned',related);
+      await expect(db.create({...plan,parents:[await db.proof('parent')]},signal)).rejects.toThrow(/父表/);
+      expect((await db.adapter.executeQuery('/* replace */ DROP TABLE parent; ' + ddl)).hasError).toBe(false);
+      expect(page()).toBe(originalPage);
+      expect(await inspect()).toBe(originalSession);
+      await expect(db.create({...plan,parents:[old]},signal)).rejects.toThrow(/父表已变化/);
+      expect(db.native().exec("SELECT 1 FROM main.sqlite_schema WHERE name='planned'")).toEqual([]);
+      expect(await db.proof('parent')).toEqual({...old,identity:originalSession});
+      expect(await db.plan('planned',plan.definition)).toEqual(plan);
+      expect((await db.adapter.executeQuery('DROP TABLE parent')).hasError).toBe(false);
+      const fresh = await db.createParent('parent');
+      expect(fresh.identity).not.toBe(old.identity);
+      await expect(db.create({...plan,parents:[old]},signal)).rejects.toThrow(/父表/);
+      expect(await db.create({...plan,parents:[fresh]},signal)).toMatchObject({kind:'created'});
+    } finally { await db.close(); }
+  });
+
+  it('refuses a populated parent even with valid proof and keeps all original rows', async () => {
+    const db = await fixture();
+    try {
+      const parent = await db.createParent('parent');
+      const plan = await db.plan('planned',related);
+      // The contents check is independent of adapter-level SQL invalidation.
+      db.native().run('INSERT INTO parent(id) VALUES(50)');
+      await expect(db.create({...plan,parents:[parent]},signal)).rejects.toThrow(/父表.*空/);
+      expect(db.native().exec('SELECT id FROM parent')[0].values).toEqual([[50]]);
+      expect(db.native().exec("SELECT 1 FROM main.sqlite_schema WHERE name='planned'")).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  it('expires creation receipts on reconnect without changing persistent table or missing-plan identity', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'connbase-receipt-'));
+    const file = join(dir, 'db.sqlite');
+    const db = await fixture(file);
+    try {
+      const parent = await db.createParent('parent');
+      const observed = await db.proof('parent');
+      const plan = await db.plan('planned',related);
+      await db.close();
+      await db.adapter.connect();
+      expect(await db.proof('parent')).toEqual(observed);
+      expect(await db.plan('planned',related)).toEqual(plan);
+      await expect(db.create({...plan,parents:[parent]},signal)).rejects.toThrow(/父表已变化/);
+    } finally { await db.close(); await unlink(file); await rmdir(dir); }
+  });
+
+  it('invalidates creation receipts on unreviewed SQL even if the table ends up empty', async () => {
+    const db = await fixture();
+    try {
+      const parent = await db.createParent('parent');
+      const plan = await db.plan('planned',related);
+      const result = await db.adapter.executeQuery('INSERT INTO parent(id) VALUES(50) RETURNING id; DELETE FROM parent');
+      expect(result.hasError).toBe(false);
+      expect(db.native().exec('SELECT count(*) FROM parent')[0].values).toEqual([[0]]);
+      await expect(db.create({...plan,parents:[parent]},signal)).rejects.toThrow(/父表/);
+    } finally { await db.close(); }
+  });
+
+  it('keeps a parent proof and missing plans through approved sibling creation, ALTER and ordinary reads', async () => {
+    const db = await fixture();
+    try {
+      const plan = await db.plan('child',related);
+      const parent = await db.createParent('parent');
+      await db.create(await db.plan('sibling'),signal);
+      await db.session({database:'main',table:'sibling',write:true}, async session => {
+        await session.execute({kind:'column',name:'note',type:'TEXT'});
+      },signal);
+      expect((await db.adapter.executeQuery('SELECT id FROM parent')).hasError).toBe(false);
+      expect((await db.proof('parent')).identity).not.toBe(parent.identity);
+      expect(await db.plan('child',related)).toEqual(plan);
+      expect(await db.create({...plan,parents:[parent]},signal)).toMatchObject({kind:'created'});
+    } finally { await db.close(); }
+  });
+
+  it('preserves declared foreign keys, verifies the parent at creation and enforces the actions', async () => {
+    const src = await fixture(), dst = await fixture();
+    try {
+      src.native().run(`CREATE TABLE parent(tenant INTEGER NOT NULL,code TEXT NOT NULL,alias TEXT,
+          PRIMARY KEY(code,tenant),UNIQUE(alias));
+        CREATE TABLE child(
+          id INTEGER PRIMARY KEY,tenant INTEGER,code TEXT,
+          alias TEXT CONSTRAINT [fk_alias] REFERENCES parent(alias) ON UPDATE RESTRICT ON DELETE SET NULL,
+          ancestor INTEGER REFERENCES child(id) ON DELETE SET NULL,
+          CONSTRAINT "fk_pair" FOREIGN KEY(code,tenant) REFERENCES parent(code,tenant)
+            ON DELETE CASCADE ON UPDATE CASCADE);
+        INSERT INTO parent VALUES(1,'p','a');
+        INSERT INTO child VALUES(1,1,'p','a',NULL)`);
+      const parent = await src.source('parent'), child = await src.source('child');
+      if (parent.kind !== 'source' || child.kind !== 'source') throw Error('Missing source');
+      expect(parent.definition.foreignKeys).toEqual([]);
+      expect(child.definition.foreignKeys).toEqual([
+        {name:'fk_alias',columns:['alias'],table:'parent',references:['alias'],onDelete:'SET NULL',onUpdate:'RESTRICT'},
+        {name:null,columns:['ancestor'],table:'child',references:['id'],onDelete:'SET NULL',onUpdate:'NO ACTION'},
+        {name:'fk_pair',columns:['code','tenant'],table:'parent',references:['code','tenant'],onDelete:'CASCADE',onUpdate:'CASCADE'},
+      ]);
+      const plan = await dst.plan('child',child.definition);
+      expect(plan.sql).toContain('CONSTRAINT "fk_pair" FOREIGN KEY ("code", "tenant") REFERENCES "parent" ("code", "tenant") ON DELETE CASCADE ON UPDATE CASCADE');
+      const made = await dst.create(await dst.plan('parent',parent.definition),signal);
+      if (made.kind !== 'created') throw Error('Missing parent');
+      const parents = [{table:'parent',identity:made.identity,definition:made.definition}];
+      await expect(dst.create(plan,signal)).rejects.toThrow();
+      expect(await dst.create({...plan,parents},signal)).toMatchObject({kind:'created',rows:0,definition:child.definition});
+      expect(dst.native().exec('SELECT * FROM child')).toEqual([]);
+      expect(() => dst.native().run("INSERT INTO child(id,tenant,code) VALUES(1,1,'p')")).toThrow(/FOREIGN KEY/);
+      dst.native().run(`INSERT INTO parent VALUES(1,'p','a');
+        INSERT INTO child VALUES(1,1,'p','a',NULL),(2,NULL,NULL,'a',1);
+        UPDATE parent SET tenant=2`);
+      expect(dst.native().exec('SELECT tenant FROM child WHERE id=1')[0].values).toEqual([[2]]);
+      expect(() => dst.native().run("UPDATE parent SET alias='b'")).toThrow(/FOREIGN KEY/);
+      dst.native().run('DELETE FROM parent');
+      expect(dst.native().exec('SELECT id,alias,ancestor FROM child')[0].values).toEqual([[2,null,null]]);
+      expect(src.native().exec('SELECT id,tenant FROM child')[0].values).toEqual([[1,1]]);
+    } finally { await src.close(); await dst.close(); }
+  });
+
+  it('checks a self reference against an independent unique index and preserves SET DEFAULT', async () => {
+    const src = await fixture(), dst = await fixture();
+    try {
+      src.native().run(`CREATE TABLE tree(code TEXT NOT NULL,
+          parent TEXT DEFAULT 'root' REFERENCES tree(code) ON UPDATE NO ACTION ON DELETE SET DEFAULT);
+        CREATE UNIQUE INDEX by_code ON tree(code)`);
+      const {definition} = await src.proof('tree');
+      const plan = await dst.plan('tree',definition);
+      expect(plan.parents).toEqual([]);
+      expect(await dst.create(plan,signal)).toMatchObject({kind:'created',definition});
+      dst.native().run(`INSERT INTO tree VALUES('root',NULL),('middle','root'),('leaf','middle');
+        DELETE FROM tree WHERE code='middle'`);
+      expect(dst.native().exec("SELECT parent FROM tree WHERE code='leaf'")[0].values).toEqual([['root']]);
+      expect(() => dst.native().run("INSERT INTO tree VALUES('bad','missing')")).toThrow(/FOREIGN KEY/);
+    } finally { await src.close(); await dst.close(); }
+  });
+
+  it('requires one proof per external parent in first-use order and rechecks identities and definitions', async () => {
+    const src = await fixture(), dst = await fixture();
+    try {
+      const tables = 'CREATE TABLE z(id INTEGER PRIMARY KEY); CREATE TABLE a(id INTEGER PRIMARY KEY)';
+      src.native().run(tables + '; CREATE TABLE links(x INTEGER REFERENCES z(id),y INTEGER REFERENCES a(id),z INTEGER REFERENCES z(id))');
+      const {definition} = await src.proof('links');
+      const plan = await dst.plan('links',definition);
+      const remote = [await src.proof('z'),await src.proof('a')];
+      await expect(dst.create({...plan,parents:remote},signal)).rejects.toThrow();
+      const createParents = async () => [await dst.createParent('z',remote[0].definition),await dst.createParent('a',remote[1].definition)];
+      const [z,a] = await createParents();
+      const stable = (await dst.proof('z')).identity;
+      const {parents:_,...omitted} = plan;
+      const staged = vi.spyOn(dst.native(),'export');
+      try {
+        await expect(dst.create(omitted as CreateRequest,signal)).rejects.toThrow();
+        for (const parents of [[a,z],[z],[z,a,z],remote,[z,{...a,identity:'0'.repeat(64)}]]) {
+          await expect(dst.create({...plan,parents},signal)).rejects.toThrow();
+        }
+        dst.native().run('INSERT INTO z VALUES(8); ALTER TABLE z ADD COLUMN label TEXT');
+        expect((await dst.proof('z')).identity).toBe(stable);
+        await expect(dst.create({...plan,parents:[z,a]},signal)).rejects.toThrow(/父表已变化/);
+        expect(staged).not.toHaveBeenCalled();
+      } finally { staged.mockRestore(); }
+      expect(dst.native().exec("SELECT 1 FROM main.sqlite_schema WHERE name='links'")).toEqual([]);
+      expect(dst.native().exec('SELECT id FROM z')[0].values).toEqual([[8]]);
+      expect((await dst.adapter.executeQuery('DROP TABLE z; DROP TABLE a')).hasError).toBe(false);
+      expect(await dst.create({...plan,parents:await createParents()},signal)).toMatchObject({kind:'created'});
+    } finally { await src.close(); await dst.close(); }
+  });
+
+  it('rejects unknown or incompatible parent keys, implicit references, custom matching and deferred actions', async () => {
+    const db = await fixture();
+    try {
+      db.native().run('CREATE TABLE parent(id INTEGER PRIMARY KEY,x TEXT,y TEXT,z TEXT,UNIQUE(x,y))');
+      for (const [i,body] of [
+        'v INTEGER REFERENCES parent', 'v INTEGER REFERENCES parent(missing)',
+        'v TEXT REFERENCES parent(id)', 'v TEXT REFERENCES parent(z)', 'v TEXT REFERENCES parent(x)',
+        'v TEXT,w TEXT,FOREIGN KEY(v,w) REFERENCES parent(y,x)',
+        'v INTEGER REFERENCES parent(id) MATCH FULL', 'v INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED',
+        'v INTEGER REFERENCES parent(id) NOT DEFERRABLE', 'v INTEGER REFERENCES parent(id) ON INSERT CASCADE',
+        'v INTEGER REFERENCES parent(id) ON DELETE SET NULL ON DELETE RESTRICT',
+        'v INTEGER, CONSTRAINT "unsafe name" FOREIGN KEY(v) REFERENCES parent(id)',
+      ].entries()) {
+        const name = 'bad_fk_' + i;
+        db.native().run('CREATE TABLE ' + name + '(' + body + ')');
+        await expect(db.source(name),body).rejects.toThrow();
+      }
+      db.native().run('CREATE TABLE cycle1(id INTEGER PRIMARY KEY,k INTEGER REFERENCES cycle2(id));' +
+        'CREATE TABLE cycle2(id INTEGER PRIMARY KEY,k INTEGER REFERENCES cycle1(id))');
+      expect((await db.proof('cycle1')).definition.foreignKeys[0].table).toBe('cycle2');
+    } finally { await db.close(); }
+  });
+
+  it('rejects disagreements with the foreign key catalog and never publishes a changed action', async () => {
+    const src = await fixture(), dst = await fixture();
+    try {
+      src.native().run(`CREATE TABLE p(id INTEGER PRIMARY KEY);
+        CREATE TABLE t(k INTEGER REFERENCES p(id) ON DELETE CASCADE);
+        CREATE TABLE different(k INTEGER REFERENCES p(id) ON DELETE RESTRICT)`);
+      const native = src.native(), read = native.prepare.bind(native);
+      const mismatch = vi.spyOn(native,'prepare').mockImplementation((sql,params) =>
+        read(sql === 'PRAGMA main.foreign_key_list("t")' ? 'PRAGMA main.foreign_key_list("different")' : sql,params));
+      try { await expect(src.source('t')).rejects.toThrow(); }
+      finally { mismatch.mockRestore(); }
+      const {definition} = await src.proof('t');
+      dst.native().run('CREATE TABLE untouched(id INTEGER PRIMARY KEY); INSERT INTO untouched VALUES(5)');
+      const parent = await dst.createParent('p',(await src.proof('p')).definition);
+      const plan = {...await dst.plan('t',definition),parents:[parent]};
+      const original = dst.native();
+      const proto = Object.getPrototypeOf(original) as import('sql.js').Database;
+      const prepare = proto.prepare;
+      const inject = vi.spyOn(proto,'prepare').mockImplementation(function(this: typeof original, sql, params) {
+        if (this !== original && sql === plan.sql) sql = sql.replace('ON DELETE CASCADE','ON DELETE SET NULL');
+        return prepare.call(this,sql,params);
+      });
+      try { await expect(dst.create(plan,signal)).rejects.toThrow(/结构或行数/); }
+      finally { inject.mockRestore(); }
+      expect(dst.native()).toBe(original);
+      expect(original.exec("SELECT 1 FROM main.sqlite_schema WHERE name='t'")).toEqual([]);
+      expect(original.exec('SELECT id FROM untouched')[0].values).toEqual([[5]]);
+      expect(await dst.create(plan,signal)).toMatchObject({kind:'created',definition});
+    } finally { await src.close(); await dst.close(); }
+  });
+
   it('preserves decoded literals, ordered UNIQUE declarations and independent indexes without widening ALTER', async () => {
     const src = await fixture(), dst = await fixture();
     try {
@@ -288,7 +532,8 @@ describe('SQLite missing table deployment', () => {
         expect(request.expected).toMatch(/^[a-f0-9]{64}$/);
         const created = await db.create(request, signal);
         expect(created).toEqual({ kind: 'created', definition: source.definition,
-          identity: (await db.source(request.table)).identity, rows: 0 });
+          identity: expect.stringMatching(/^[a-f0-9]{64}$/), rows: 0 });
+        expect(created.identity).not.toBe((await db.source(request.table)).identity);
         expect(db.native().exec('SELECT count(*) FROM main.' + request.table)[0].values).toEqual([[0]]);
         await expect(db.create(request, signal)).rejects.toThrow();
       }

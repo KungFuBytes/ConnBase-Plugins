@@ -104,6 +104,7 @@ export class SqliteAdapter implements SqlAdapter {
   private readonly filePath: string;
   private readonly isMemory: boolean;
   private readonly instanceId = randomUUID();
+  private createGeneration = '';
   private readonly readOnly: boolean;
 
   constructor(private readonly config: ConnectionConfig) {
@@ -134,6 +135,7 @@ export class SqliteAdapter implements SqlAdapter {
       }
     }
     this.db.run('PRAGMA foreign_keys = ON;');
+    this.createGeneration = randomUUID();
     this.unsavedChanges = false;
   }
 
@@ -280,7 +282,7 @@ export class SqliteAdapter implements SqlAdapter {
     const req = createRequest('sqlite', input, this.readOnly);
     return this.structureWork(req.database, parent, async (current, write, signal) => {
       signal.throwIfAborted();
-      return createSqlite(req, this.schemaStorage(), current, write);
+      return createSqlite(req, this.schemaStorage(), this.createGeneration, current, write);
     });
   };
 
@@ -492,17 +494,28 @@ export class SqliteAdapter implements SqlAdapter {
     };
   }
 
+  // An unreviewed statement can replace a just-created parent and reuse its
+  // root page. Expire its receipt before attempting any SQL not proven read-only,
+  // including partial scripts, commented DDL and WITH ... RETURNING.
+  private checkSql(sql: string) {
+    try { assertReadOnlySql(sql,'sqlite'); }
+    catch {
+      if (this.readOnly) throw Error('只读模式 (read-only) 禁止执行该语句。');
+      this.createGeneration = randomUUID();
+    }
+  }
+
   private executeBound = async (sql: string, input: BoundValue[], _database?: string,
     signal = new AbortController().signal): Promise<QueryExecutionResponse> => {
     const { values, command } = validateBoundSql(sql, input, 'sqlite');
     const start = performance.now();
     let cancelled = signal.aborted;
     try {
-      if (this.readOnly) assertReadOnlySql(sql, 'sqlite');
       const result = await this.exclusive(signal, async (original, task) => {
         let db = original;
         try {
           task.throwIfAborted();
+          this.checkSql(sql);
           // WITH may end in DML, including RETURNING. Stage all potential writes
           // until iteration, cancellation checks and atomic persistence succeed.
           if (!this.readOnly && command !== 'SELECT' && command !== 'EXPLAIN') {
@@ -559,10 +572,7 @@ export class SqliteAdapter implements SqlAdapter {
         const isWrite = /^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|REPLACE|VACUUM|REINDEX)/i.test(
           stmtSql
         );
-        if(this.readOnly) {
-          try {assertReadOnlySql(stmtSql,'sqlite');}
-          catch {throw new Error('只读模式 (read-only) 禁止执行该语句。');}
-        }
+        this.checkSql(stmtSql);
 
         const stmt = db.prepare(stmtSql);
         const cols = uniqueLabels(stmt.getColumnNames());
@@ -720,6 +730,7 @@ export class SqliteAdapter implements SqlAdapter {
 
     try {
       await this.structureWork(req.database, new AbortController().signal, async (_current, write) => {
+        this.createGeneration = randomUUID();
         for (const s of statements) write(s);
       });
       return { success: true, statements };

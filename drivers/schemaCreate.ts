@@ -2,17 +2,24 @@ import {qualifyTable,quoteIdent} from '../sdk/driver';
 import {schemaName,schemaType,schemaRequest} from './schemaSession';
 
 export type CreateDefault = {kind:'number'|'text'|'boolean';value:string};
+export type CreateAction = 'NO ACTION'|'RESTRICT'|'CASCADE'|'SET NULL'|'SET DEFAULT';
+export type CreateForeignKey = {
+  name:string|null; columns:string[]; table:string; references:string[];
+  onDelete:CreateAction; onUpdate:CreateAction;
+};
 export type CreateDefinition = {
   columns: {name:string;type:string;nullable:boolean;defaultValue:CreateDefault|null}[];
   primaryKey:string[];
   indexes:{name:string;columns:string[];unique:boolean}[];
   uniqueConstraints:{name:string|null;columns:string[]}[];
+  foreignKeys:CreateForeignKey[];
   mysql?:{charset:string;collation:string};
 };
+export type CreateParent = {table:string;identity:string;definition:CreateDefinition};
 export type CreateRequest = {database:string;schema?:string;table:string} & (
   | {action:'source'}
   | {action:'probe';definition:CreateDefinition}
-  | {action:'create';definition:CreateDefinition;expected:string;sql:string;indexSql:string[]}
+  | {action:'create';definition:CreateDefinition;expected:string;sql:string;indexSql:string[];parents:CreateParent[]}
 );
 export type CreateResult =
   | {kind:'source';identity:string;revision:string;definition:CreateDefinition}
@@ -76,13 +83,28 @@ function defaultClause(engine:Engine,column:CreateDefinition['columns'][number])
   return ' DEFAULT '+value;
 }
 
+export function validateParent(engine:Engine,child:CreateDefinition,fk:CreateDefinition['foreignKeys'][number],
+    parent:CreateDefinition) {
+  const match=(key:string[])=>key.length===fk.references.length && key.every((k,i)=>k===fk.references[i]);
+  requireValid(match(parent.primaryKey) || parent.uniqueConstraints.some(k=>match(k.columns)) ||
+    (!(engine==='postgresql' && child===parent) && parent.indexes.some(k=>k.unique && match(k.columns))));
+  requireValid(fk.columns.every((column,i)=>{
+    const local=child.columns.find(c=>c.name===column);
+    const remote=parent.columns.find(c=>c.name===fk.references[i]);
+    return !!local && !!remote && local.type.toLowerCase()===remote.type.toLowerCase();
+  }));
+  if(engine==='mysql') requireValid(child.mysql?.charset===parent.mysql?.charset &&
+    child.mysql?.collation===parent.mysql?.collation);
+}
+
 export function createStatements(engine:Engine,target:Target,definition:CreateDefinition) {
   const {database,schema,table}=target;
   const mysql=engine==='mysql', pg=engine==='postgresql';
   requireValid(schemaName(engine,table) && (engine==='sqlite' ? !/^sqlite_/i.test(table) : schemaName(engine,database)) &&
     (pg ? !!schema && schemaName(engine,schema) : schema===undefined));
-  shape(definition,['columns','primaryKey','indexes','uniqueConstraints',...(mysql?['mysql']:[])]);
-  const {columns,primaryKey,indexes,uniqueConstraints}=definition;
+  shape(definition,['columns','primaryKey','indexes','uniqueConstraints','foreignKeys',...(mysql?['mysql']:[])]);
+  const {columns,primaryKey,indexes,uniqueConstraints,foreignKeys}=definition;
+  array(foreignKeys,32);
   array(columns,512);
   array(primaryKey,mysql?16:32);
   array(indexes,32);
@@ -148,6 +170,32 @@ export function createStatements(engine:Engine,target:Target,definition:CreateDe
   const ordered=mysql ? [...uniqueKeys,...sorted.filter(i=>!i.unique)] :
     pg ? sorted : sorted.map(i=>i.unique?uniqueKeys[next++]:i);
   requireValid(ordered.every((key,i)=>indexes[i]===key));
+  const actions=['NO ACTION','CASCADE','RESTRICT','SET NULL',...(!mysql?['SET DEFAULT']:[])];
+  const foreignNames=new Set(uniqueConstraints.flatMap(c=>c.name===null?[]:[normalized(c.name)]));
+  if(pg && primaryKey.length)foreignNames.add(table+'_pkey');
+  for(const [i,fk] of foreignKeys.entries()) {
+    shape(fk,['name','columns','table','references','onDelete','onUpdate']);
+    const {name,columns:fields,table:parent,references,onUpdate,onDelete}=fk;
+    const local=keyColumns(fields);
+    array(references,mysql?16:32);
+    requireValid(schemaName(engine,parent) && !(engine==='sqlite' && /^sqlite_/i.test(parent)) &&
+      actions.includes(onUpdate) && actions.includes(onDelete) && fields.length===references.length &&
+      references.every(c=>schemaName(engine,c)) && new Set(references.map(normalized)).size===references.length);
+    if(name===null)requireValid(engine==='sqlite');
+    else {
+      requireValid(schemaName(engine,name) && !foreignNames.has(normalized(name)) &&
+        (engine==='sqlite' || i===0 || foreignKeys[i-1].name!<name));
+      foreignNames.add(normalized(name));
+    }
+    if(mysql) {
+      requireValid([primaryKey,...indexes.map(k=>k.columns)].some(k=>fields.every((f,j)=>k[j]===f)));
+      if(onDelete==='SET NULL'||onUpdate==='SET NULL')requireValid(fields.every(f=>columns.some(c=>c.name===f&&c.nullable)));
+    }
+    if(parent===table)validateParent(engine,definition,fk,definition);
+    const full=engine==='sqlite'?quote(parent):qualifyTable(parent,engine,database,schema);
+    terms.push((name===null?'':'CONSTRAINT '+quote(name)+' ')+'FOREIGN KEY'+local+' REFERENCES '+full+
+      ' ('+references.map(quote).join(', ')+') ON DELETE '+onDelete+' ON UPDATE '+onUpdate);
+  }
   let sql='CREATE TABLE '+qualified+' ('+terms.join(', ')+')';
   if (mysql) {
     const options=definition.mysql!;
@@ -165,11 +213,20 @@ export function createRequest(engine:Engine,input:CreateRequest,readOnly:boolean
   const {action,database,schema,table}=req;
   const keys=['action','database','table',...(Object.hasOwn(req,'schema')?['schema']:[])];
   requireValid(action==='source'||action==='probe'||action==='create');
-  shape(req,action==='source'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql','indexSql']);
+  shape(req,action==='source'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql','indexSql','parents']);
   schemaRequest(engine,{database,schema,table,write:action!=='source'},readOnly);
   if (action!=='source') {
     const {sql,indexSql}=createStatements(engine,req,req.definition);
     if (action==='create') {
+      array(req.parents,32);
+      const parents=[...new Set(req.definition.foreignKeys.map(k=>k.table).filter(name=>name!==table))];
+      requireValid(parents.length===req.parents.length);
+      for(const [i,p] of req.parents.entries()) {
+        shape(p,['table','identity','definition']);
+        requireValid(p.table===parents[i] && typeof p.identity==='string' && /^[a-f0-9]{64}$/.test(p.identity));
+        createStatements(engine,{database,schema,table:p.table},p.definition);
+        for(const key of req.definition.foreignKeys)if(key.table===p.table)validateParent(engine,req.definition,key,p.definition);
+      }
       array(req.indexSql,32);
       requireValid(typeof req.expected==='string' && /^[a-f0-9]{64}$/.test(req.expected) && req.sql===sql &&
         req.indexSql.length===indexSql.length && indexSql.every((s,i)=>req.indexSql[i]===s));

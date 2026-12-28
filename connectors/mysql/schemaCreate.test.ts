@@ -6,7 +6,7 @@ import type {CreateDefinition,SqlSchemaCreate} from '../../drivers/schemaCreate'
 
 const native=createRequire(new URL('../../drivers/mysql/adapter.ts', import.meta.url))('mysql2/promise');
 const table={database:'shop',table:'items'};
-const definition={columns:[{name:'id',type:'int',nullable:false,defaultValue:null}],primaryKey:['id'],indexes:[],uniqueConstraints:[],
+const definition={columns:[{name:'id',type:'int',nullable:false,defaultValue:null}],primaryKey:['id'],indexes:[],uniqueConstraints:[],foreignKeys:[],
   mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}};
 const signal=new AbortController().signal;
 const probe={...table,action:'probe' as const,definition};
@@ -19,6 +19,7 @@ function ordinaryCatalog() {
     INDEX_TYPE:'BTREE',EXPRESSION:null,IS_VISIBLE:'YES',COMMENT:'',INDEX_COMMENT:'',
   });
   return {
+    foreign:[] as Record<string,unknown>[],
     columns:['id','slot','catalog'].map((COLUMN_NAME):Record<string,unknown>=>({COLUMN_NAME,COLUMN_TYPE:'int',IS_NULLABLE:'NO',
       COLUMN_DEFAULT:null,EXTRA:'',COLUMN_COMMENT:'',CHARACTER_SET_NAME:null,COLLATION_NAME:null,GENERATION_EXPRESSION:''})),
     keys:[key('PRIMARY','id'),key('a_catalog','catalog'),key('Z_slot','slot'),key('Z_slot','id',2)],
@@ -30,31 +31,45 @@ function fixture(readOnly=false){
   const adapter=new MysqlAdapter({type:'mysql',readOnly} as ConnectionConfig,'127.0.0.1',0);
   Object.assign(adapter,{pool:{},controlOptions:{}});
   const options={available:true,occupied:false,warning:false,server:'a',lost:false,partial:0,visible:1,generated:0,
+    references:true,foreignChecks:1,collision:'',incoming:false,parentHasRows:false,afterWrite:()=>{},
     mode:'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',innodbStrict:1,requirePk:0};
-  const catalog=ordinaryCatalog();
-  const run=vi.fn(async(input:string|{sql:string})=>{
+  const catalog=ordinaryCatalog(),parent=ordinaryCatalog();
+  parent.ddl=parent.ddl.replace('`items`','`parents`').replace('KEY `Z_slot`','UNIQUE KEY `Z_slot`');
+  for(const k of parent.keys)if(k.INDEX_NAME==='Z_slot')k.NON_UNIQUE=0;
+  const run=vi.fn(async(input:string|{sql:string},args:string[]=[])=>{
     const sql=typeof input==='string'?input:input.sql;
+    const isParent=args[1]==='parents'||sql.includes('`shop`.`parents`');
+    const current=isParent?parent:catalog;
     if(sql.startsWith('SET ')){
-      if(/sql_mode|innodb_strict_mode|sql_require_primary_key/i.test(sql))throw Error('Unexpected SET');
+      if(/sql_mode|innodb_strict_mode|sql_require_primary_key|foreign_key_checks/i.test(sql))throw Error('Unexpected SET');
       return [[]];
     }
-    if(sql.includes('SCHEMA_PRIVILEGES'))return [options.available?[{privilege:'SELECT'},{privilege:'CREATE'},{privilege:'TRIGGER'}]:[]];
+    if(sql.includes('SCHEMA_PRIVILEGES'))return [options.available?[{privilege:'SELECT'},{privilege:'CREATE'},{privilege:'TRIGGER'},
+      ...(options.references?[{privilege:'REFERENCES'}]:[])]:[]];
     if(sql.includes('information_schema.SCHEMATA'))return [[{server_id:options.server,db_name:'shop',fold:1,
       partial:options.partial,visible_pk:options.visible,automatic_pk:options.generated,
       sql_modes:sql.includes('@@SESSION.sql_mode')?options.mode:undefined,
+      foreign_checks:sql.includes('@@SESSION.foreign_key_checks')?options.foreignChecks:undefined,
       innodb_strict:sql.includes('@@SESSION.innodb_strict_mode')?options.innodbStrict:undefined,
       require_pk:sql.includes('@@SESSION.sql_require_primary_key')?options.requirePk:undefined}]];
-    if(sql==='START TRANSACTION READ ONLY'||sql.startsWith('SELECT 1 FROM `shop`.`items` LIMIT '))return [[]];
-    if(sql.includes('information_schema.COLLATIONS'))return [[{TABLE_SCHEMA:'shop',TABLE_NAME:'items',
+    if(sql==='START TRANSACTION READ ONLY'||sql.startsWith('SELECT 1 FROM `shop`.`items` LIMIT ')||
+       sql==='SELECT 1 FROM `shop`.`parents` LIMIT 0')return [[]];
+    if(sql==='SELECT 1 FROM `shop`.`parents` LIMIT 1')return [options.parentHasRows?[{'1':1}]:[]];
+    if(sql.includes('information_schema.COLLATIONS'))return [[{TABLE_SCHEMA:'shop',TABLE_NAME:isParent?'parents':'items',
       collation_name:'utf8mb4_bin',charset_name:'utf8mb4'}]];
-    if(sql.includes('information_schema.COLUMNS'))return [catalog.columns];
-    if(sql.includes('information_schema.STATISTICS'))return [catalog.keys];
+    if(sql.includes('information_schema.COLUMNS'))return [current.columns];
+    if(sql.includes('information_schema.STATISTICS'))return [current.keys];
     if(sql.includes('information_schema.TRIGGERS'))return [[]];
-    if(sql==='SHOW CREATE TABLE `shop`.`items`')return [[{'Create Table':catalog.ddl}]];
+    if(sql.startsWith('SHOW CREATE TABLE `shop`.'))return [[{'Create Table':current.ddl}]];
     if(sql.includes('information_schema.TABLES'))return [options.occupied?[{TABLE_NAME:'items'}]:[]];
-    if(sql.includes('information_schema.REFERENTIAL_CONSTRAINTS'))return [[]];
+    if(sql.includes('information_schema.REFERENTIAL_CONSTRAINTS')){
+      if(sql.includes('information_schema.KEY_COLUMN_USAGE'))return [current.foreign];
+      if(sql.includes('CONSTRAINT_NAME IN'))return [args.slice(1).some(n=>n.toLowerCase()===options.collision)?[{}]:[]];
+      return [options.incoming?[{}]:[]];
+    }
     if(sql.startsWith('CREATE TABLE')) {
       if(options.lost)throw Error('private server details');
+      options.afterWrite();
       return [{warningStatus:Number(options.warning)}];
     }
     throw Error('native private error');
@@ -62,9 +77,125 @@ function fixture(readOnly=false){
   const connection={on:vi.fn(),execute:run,query:run,rollback:vi.fn(),destroy:vi.fn()};
   vi.spyOn(native,'createConnection').mockResolvedValue(connection);
   const call=adapter.capabilities['sql.schema-create'] as SqlSchemaCreate;
-  return {options,catalog,call,writes:()=>run.mock.calls.filter(([input])=>(typeof input==='string'?input:input.sql).startsWith('CREATE TABLE'))};
+  return {options,catalog,parent,call,run,writes:()=>run.mock.calls.filter(([input])=>(typeof input==='string'?input:input.sql).startsWith('CREATE TABLE'))};
 }
 afterEach(()=>vi.restoreAllMocks());
+
+const child:CreateDefinition={...indexed,foreignKeys:[
+  {name:'Z_pair',columns:['slot','id'],table:'parents',references:['slot','id'],onDelete:'NO ACTION',onUpdate:'RESTRICT'},
+  {name:'a_self',columns:['catalog'],table:'items',references:['id'],onDelete:'CASCADE',onUpdate:'NO ACTION'},
+]};
+function foreignFixture(){
+  const f=fixture();
+  const {catalog}=f;
+  const row={CONSTRAINT_SCHEMA:'shop',TABLE_SCHEMA:'shop',TABLE_NAME:'items',UNIQUE_CONSTRAINT_SCHEMA:'shop',
+    REFERENCED_TABLE_SCHEMA:'shop',ENFORCED:'YES',MATCH_OPTION:'NONE',ORDINAL_POSITION:1,POSITION_IN_UNIQUE_CONSTRAINT:1};
+  const pair={...row,CONSTRAINT_NAME:'Z_pair',REFERENCED_TABLE_NAME:'parents',PARENT_NAME:'parents',
+    UNIQUE_CONSTRAINT_NAME:'Z_slot',DELETE_RULE:'NO ACTION',UPDATE_RULE:'RESTRICT'};
+  catalog.foreign=[
+    {...pair,COLUMN_NAME:'slot',REFERENCED_COLUMN_NAME:'slot'},
+    {...pair,COLUMN_NAME:'id',REFERENCED_COLUMN_NAME:'id',ORDINAL_POSITION:2,POSITION_IN_UNIQUE_CONSTRAINT:2},
+    {...row,CONSTRAINT_NAME:'a_self',COLUMN_NAME:'catalog',REFERENCED_COLUMN_NAME:'id',
+      REFERENCED_TABLE_NAME:'items',PARENT_NAME:'items',UNIQUE_CONSTRAINT_NAME:'PRIMARY',DELETE_RULE:'CASCADE',UPDATE_RULE:'NO ACTION'},
+  ];
+  catalog.ddl=catalog.ddl.replace('\n) ENGINE=',',\n  '+
+    'CONSTRAINT `a_self` FOREIGN KEY (`catalog`) REFERENCES `items` (`id`) ON DELETE CASCADE,\n  '+
+    'CONSTRAINT `Z_pair` FOREIGN KEY (`slot`, `id`) REFERENCES `parents` (`slot`, `id`) ON UPDATE RESTRICT\n) ENGINE=');
+  async function plan(){
+    const result=await f.call({...probe,definition:child},signal);
+    if(result.kind!=='missing')throw Error('Missing probe');
+    const parent=await f.call({...source,table:'parents'},signal);
+    if(parent.kind!=='source')throw Error('Missing parent');
+    return {...table,action:'create' as const,definition:child,expected:result.identity,sql:result.sql,indexSql:result.indexSql,
+      parents:[{table:'parents',identity:parent.identity,definition:parent.definition}]};
+  }
+  return {...f,plan};
+}
+
+it('reconstructs same-schema foreign keys by name, preserving column order and the two NO ACTION omissions',async()=>{
+  const {call,plan,run,writes,options}=foreignFixture();
+  options.incoming=true; // An existing source, including a parent, may have incoming references.
+  expect(await call(source,signal)).toMatchObject({kind:'source',definition:child});
+  options.incoming=false;
+  const req=await plan();
+  expect(req.sql).toContain('CONSTRAINT `Z_pair` FOREIGN KEY (`slot`, `id`) REFERENCES `shop`.`parents` (`slot`, `id`) '+
+    'ON DELETE NO ACTION ON UPDATE RESTRICT, CONSTRAINT `a_self` FOREIGN KEY (`catalog`) REFERENCES `shop`.`items` (`id`) '+
+    'ON DELETE CASCADE ON UPDATE NO ACTION');
+  const parentReads=()=>run.mock.calls.filter(([sql])=>sql==='SHOW CREATE TABLE `shop`.`parents`').length;
+  expect(parentReads()).toBe(1); // The probe did not require the missing parent.
+  expect(await call(req,signal)).toMatchObject({kind:'created',rows:0,definition:child});
+  expect(parentReads()).toBe(3);
+  expect(writes()).toHaveLength(1);
+});
+
+it('refuses cross-database, ambiguous, unsupported and mismatched foreign-key metadata',async()=>{
+  const {catalog,call,writes}=foreignFixture();
+  const part=catalog.foreign[1];
+  for(const change of [
+    {REFERENCED_TABLE_SCHEMA:'other'}, {UNIQUE_CONSTRAINT_SCHEMA:'other'}, {TABLE_SCHEMA:'other'},
+    {PARENT_NAME:'other'}, {UNIQUE_CONSTRAINT_NAME:null}, {UNIQUE_CONSTRAINT_NAME:'other'}, {MATCH_OPTION:'FULL'}, {ENFORCED:'NO'},
+    {DELETE_RULE:'SET DEFAULT'}, {UPDATE_RULE:'CASCADE'}, {ORDINAL_POSITION:3},
+    {POSITION_IN_UNIQUE_CONSTRAINT:1}, {COLUMN_NAME:'slot'}, {REFERENCED_COLUMN_NAME:'slot'},
+  ]){
+    catalog.foreign[1]={...part,...change};
+    await expect(call(source,signal)).rejects.toThrow();
+  }
+  catalog.foreign[1]=part;
+  const ddl=catalog.ddl;
+  for(const invalid of [ddl.replace('ON UPDATE RESTRICT','ON UPDATE CASCADE'),
+    ddl.replace('REFERENCES `parents`','REFERENCES `other`.`parents`'),ddl.replace('ON UPDATE RESTRICT','ON DELETE NO ACTION ON UPDATE RESTRICT')]){
+    catalog.ddl=invalid;
+    await expect(call(source,signal)).rejects.toThrow();
+  }
+  catalog.ddl=ddl;
+  expect(await call(source,signal)).toMatchObject({definition:child});
+  expect(writes()).toHaveLength(0);
+});
+
+it('rechecks constraint names, incoming references, session checks and REFERENCES grants at preview and write',async()=>{
+  const {call,options,plan,writes}=foreignFixture();
+  const req=await plan();
+  const normal={...options};
+  for(const change of [{collision:'z_pair'},{collision:'a_self'},{incoming:true},{references:false},{foreignChecks:0}]){
+    Object.assign(options,normal,change);
+    await expect(call({...probe,definition:child},signal)).rejects.toThrow();
+    await expect(call(req,signal)).rejects.toThrow();
+  }
+  expect(writes()).toHaveLength(0);
+});
+
+it.each(['before','after'])('requires an empty deployment parent %s CREATE without requiring the source to be empty',async when=>{
+  const {call,plan,run,writes,options}=foreignFixture();
+  options.parentHasRows=true;
+  const req=await plan();
+  if(when==='after'){
+    options.parentHasRows=false;
+    options.afterWrite=()=>{options.parentHasRows=true;};
+  }
+  await expect(call(req,signal)).rejects.toThrow(when==='before'?/^无法核实 MySQL/:/^提交结果未知/);
+  expect(writes()).toHaveLength(when==='before'?0:1);
+  const reads=run.mock.calls.filter(([sql])=>sql==='SELECT 1 FROM `shop`.`parents` LIMIT 1');
+  expect(reads).toHaveLength(when==='before'?1:2);
+});
+
+it('refuses stale parent proofs before DDL and reports uncertainty for parent changes after DDL',async()=>{
+  const {call,plan,parent,writes,options}=foreignFixture();
+  const req=await plan();
+  await expect(call({...req,parents:[]},signal)).rejects.toThrow();
+  await expect(call({...req,parents:[{...req.parents[0],identity:'b'.repeat(64)}]},signal)).rejects.toThrow();
+  const alter=()=>{
+    parent.columns[2].IS_NULLABLE='YES';
+    parent.ddl=parent.ddl.replace('`catalog` int NOT NULL','`catalog` int DEFAULT NULL');
+  };
+  const original=structuredClone(parent);
+  alter();
+  await expect(call(req,signal)).rejects.toThrow();
+  expect(writes()).toHaveLength(0);
+  Object.assign(parent,original);
+  options.afterWrite=alter;
+  await expect(call(req,signal)).rejects.toThrow(/^提交结果未知/);
+  expect(writes()).toHaveLength(1);
+});
 
 it('reads ordinary indexes in code-unit name order while preserving each key order',async()=>{
   const {call,catalog,writes}=fixture(true);
@@ -109,7 +240,7 @@ it('preserves a composite UNIQUE KEY without inventing a primary key, and verifi
     "`slot` decimal(8,2) NOT NULL DEFAULT -12.30, `catalog` varchar(32) DEFAULT '蓝色 O''Neil', `tag` char(3) DEFAULT '', "+
     "UNIQUE KEY `Z_slot` (`slot`, `id`), KEY `a_catalog` (`catalog`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
   expect(writes()).toEqual([]);
-  const result=await call({...req,action:'create',expected:preview.identity,sql:preview.sql,indexSql:preview.indexSql},signal);
+  const result=await call({...req,action:'create',parents:[],expected:preview.identity,sql:preview.sql,indexSql:preview.indexSql},signal);
   expect(result).toMatchObject({kind:'created',rows:0,definition:expected});
   expect(writes()).toHaveLength(1);
 });
@@ -161,7 +292,7 @@ it('binds independent duplicate-key conflict order to the preview and verifies t
   const reversed=await call({...probe,definition:second.definition},signal);
   if(reversed.kind!=='missing')throw Error('No preview');
   expect(reversed.identity).not.toBe(plan.identity);
-  const apply={...request,action:'create' as const,expected:plan.identity,sql:plan.sql,indexSql:plan.indexSql};
+  const apply={...request,action:'create' as const,parents:[],expected:plan.identity,sql:plan.sql,indexSql:plan.indexSql};
   await expect(call({...apply,definition:second.definition,sql:reversed.sql},signal)).rejects.toThrow();
   expect(writes()).toHaveLength(0);
   await expect(call(apply,signal)).rejects.toThrow(/^提交结果未知/);
@@ -213,9 +344,10 @@ it('refuses the superseded definition shape and a separate MySQL UNIQUE constrai
   const initial={...indexed,columns:indexed.columns.map(({defaultValue,...column})=>column)};
   const oldKeys={...indexed,indexes:indexed.indexes.map(({unique,...key})=>key)};
   const {uniqueConstraints,...missing}=indexed;
+  const {foreignKeys,...old}=indexed;
   const extra={...indexed,uniqueConstraints:[{name:'uq',columns:['catalog']}]};
-  for(const candidate of [initial,oldKeys,missing,extra]) {
-    await expect(call({...probe,definition:candidate as CreateDefinition},signal)).rejects.toThrow();
+  for(const candidate of [initial,oldKeys,missing,old,extra]) {
+    await expect(call({...probe,definition:candidate as never},signal)).rejects.toThrow();
   }
   expect(writes()).toEqual([]);
 });
@@ -229,7 +361,9 @@ it('previews and creates all keys inline, then verifies the empty target',async(
     'PRIMARY KEY (`id`), KEY `Z_slot` (`slot`, `id`), KEY `a_catalog` (`catalog`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin';
   expect(preview).toMatchObject({sql,indexSql:[]});
   expect(writes()).toEqual([]);
-  const apply={...request,action:'create' as const,expected:preview.identity,sql,indexSql:[]};
+  const apply={...request,action:'create' as const,parents:[],expected:preview.identity,sql,indexSql:[]};
+  const {parents,...old}=apply;
+  await expect(call(old as never,signal)).rejects.toThrow();
   await expect(call({...apply,indexSql:['CREATE INDEX extra ON items (id)']},signal)).rejects.toThrow();
   const reversed={...indexed,indexes:[{...indexed.indexes[0],columns:['id','slot']},indexed.indexes[1]]};
   const changed=await call({...probe,definition:reversed},signal);
@@ -280,7 +414,7 @@ it('requires strict SQL and InnoDB modes for both preview and the actual CREATE 
   options.mode='STRICT_ALL_TABLES';
   const preview=await call(request,signal);
   if(preview.kind!=='missing')throw Error('No preview');
-  const apply={...request,action:'create' as const,sql:preview.sql,indexSql:preview.indexSql,expected:preview.identity};
+  const apply={...request,action:'create' as const,parents:[],sql:preview.sql,indexSql:preview.indexSql,expected:preview.identity};
   for(const [mode,innodbStrict] of [
     ['',1],['NO_ENGINE_SUBSTITUTION',1],['NOT_STRICT_ALL_TABLES,STRICT_TRANS_TABLES_EXTRA',1],
     ['STRICT_ALL_TABLES',0],['STRICT_TRANS_TABLES',0],
@@ -301,7 +435,7 @@ it('rejects a missing primary key when the target session requires one',async()=
   if(preview.kind!=='missing')throw Error('No preview');
   options.requirePk=1;
   await expect(call(noKey,signal)).rejects.toThrow();
-  await expect(call({...noKey,action:'create',sql:preview.sql,indexSql:preview.indexSql,
+  await expect(call({...noKey,action:'create',parents:[],sql:preview.sql,indexSql:preview.indexSql,
     expected:preview.identity},signal)).rejects.toThrow();
   expect(await call({...probe,definition:indexed},signal)).toMatchObject({kind:'missing'});
   expect(writes()).toEqual([]);
@@ -313,7 +447,7 @@ it('does not report success if the created table lost a key',async()=>{
   if(preview.kind!=='missing')throw Error('No preview');
   catalog.keys.splice(1,1);
   catalog.ddl=catalog.ddl.replace('  KEY `a_catalog` (`catalog`),\n','');
-  await expect(call({...table,action:'create',definition:indexed,sql:preview.sql,indexSql:preview.indexSql,
+  await expect(call({...table,action:'create',parents:[],definition:indexed,sql:preview.sql,indexSql:preview.indexSql,
     expected:preview.identity},signal)).rejects.toThrow(/^提交结果未知/);
   expect(writes()).toHaveLength(1);
 });
@@ -323,7 +457,7 @@ it('does not report success if a UNIQUE KEY lost uniqueness during creation',asy
   const expected={...indexed,indexes:[{...indexed.indexes[1],unique:true},indexed.indexes[0]]};
   const preview=await call({...probe,definition:expected},signal);
   if(preview.kind!=='missing')throw Error('No preview');
-  await expect(call({...table,action:'create',definition:expected,sql:preview.sql,indexSql:preview.indexSql,
+  await expect(call({...table,action:'create',parents:[],definition:expected,sql:preview.sql,indexSql:preview.indexSql,
     expected:preview.identity},signal)).rejects.toThrow(/^提交结果未知/);
   expect(writes()).toHaveLength(1);
 });
@@ -334,7 +468,7 @@ it('requires visibility and an unoccupied namespace both before and after previe
   expect(result.sql).toBe('CREATE TABLE `shop`.`items` (`id` int NOT NULL, PRIMARY KEY (`id`)) '+
     'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
   expect(result.indexSql).toEqual([]);
-  const apply={...probe,action:'create' as const,expected:result.identity,sql:result.sql,indexSql:result.indexSql};
+  const apply={...probe,action:'create' as const,parents:[],expected:result.identity,sql:result.sql,indexSql:result.indexSql};
   options.available=false;
   await expect(call(apply,signal)).rejects.toThrow();
   options.available=true;

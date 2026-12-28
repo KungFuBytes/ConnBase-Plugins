@@ -3,10 +3,10 @@ import {createRequest,createStatements} from '../drivers/schemaCreate';
 
 const target={database:'shop',table:'stock'};
 const definition={columns:[{name:'sku',type:'TEXT',nullable:false,defaultValue:null},{name:'store',type:'INTEGER',nullable:false,defaultValue:null}],
-  primaryKey:['store','sku'],indexes:[],uniqueConstraints:[]};
+  primaryKey:['store','sku'],indexes:[],uniqueConstraints:[],foreignKeys:[]};
 const expected='a'.repeat(64);
 const sql='CREATE TABLE main."stock" ("sku" TEXT NOT NULL, "store" INTEGER NOT NULL, PRIMARY KEY ("store", "sku"))';
-const create={...target,action:'create' as const,definition,sql,indexSql:[],expected};
+const create={...target,action:'create' as const,definition,sql,indexSql:[],parents:[],expected};
 
 it('derives a single scoped statement from the ordered definition, never from untrusted SQL',()=>{
   expect(createRequest('sqlite',create,false)).toEqual(create);
@@ -28,7 +28,7 @@ it('rejects incomplete or ambiguous definitions, implicit casts and arbitrary cl
     {...definition,columns:[a,{...b,defaultValue:0}]}, {...definition,primaryKey:['sku','sku']},
     {...definition,primaryKey:['unknown']}, {...definition,mysql:{charset:'x',collation:'y'}},
   ]) expect(()=>createStatements('sqlite',target,d as typeof definition)).toThrow();
-  const mysql={columns:[{name:'id',type:'int',nullable:false,defaultValue:null}],primaryKey:['id'],indexes:[],uniqueConstraints:[],
+  const mysql={columns:[{name:'id',type:'int',nullable:false,defaultValue:null}],primaryKey:['id'],indexes:[],uniqueConstraints:[],foreignKeys:[],
     mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}};
   expect(createStatements('mysql',target,mysql).sql).toContain('ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
   expect(()=>createStatements('mysql',target,{...mysql,mysql:{...mysql.mysql,collation:'x; DROP'}})).toThrow();
@@ -114,7 +114,7 @@ it('forbids malformed literals, incompatible types and out-of-range constants',(
   const literal=(engine:'mysql'|'sqlite'|'postgresql',type:string,kind:string,value:string)=>
     createStatements(engine,{...target,...(engine==='postgresql'&&{schema:'audit'})},{
       columns:[{name:'a',type,nullable:true,defaultValue:{kind:kind as 'text',value}}],
-      indexes:[],uniqueConstraints:[],primaryKey:[],...(engine==='mysql'&&{mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}})});
+      indexes:[],uniqueConstraints:[],foreignKeys:[],primaryKey:[],...(engine==='mysql'&&{mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}})});
   for(const v of ['+2','003','1+3','1; SELECT 2','1e2','1.1','9223372036854775808','NaN','1\n'])
     expect(()=>literal('sqlite','INTEGER','number',v)).toThrow();
   for(const v of ['0','-1','-9223372036854775808'])expect(literal('sqlite','INTEGER','number',v).sql).toContain('DEFAULT '+v);
@@ -130,4 +130,31 @@ it('forbids malformed literals, incompatible types and out-of-range constants',(
     ['postgresql','character varying','sql','now()']]) {
     expect(()=>literal(engine as 'mysql',type,kind,value)).toThrow();
   }
+});
+
+it('binds every new referenced table, ordered columns and actions and rejects unverifiable proofs',()=>{
+  const fk={name:'fk_catalog',columns:['store','sku'],table:'catalog',references:['store','sku'],
+    onDelete:'CASCADE' as const,onUpdate:'NO ACTION' as const};
+  const d={...definition,foreignKeys:[fk]};
+  const visitor={...create,definition:d,parents:[{table:'catalog',identity:expected,definition}],
+    sql:sql.slice(0,-1)+', CONSTRAINT "fk_catalog" FOREIGN KEY ("store", "sku") REFERENCES "catalog" ("store", "sku") ON DELETE CASCADE ON UPDATE NO ACTION)'};
+  expect(createRequest('sqlite',visitor,false)).toEqual(visitor);
+  expect(createStatements('postgresql',{...target,schema:'store'},d).sql).toContain('REFERENCES "store"."catalog" ("store", "sku")');
+  const parent=visitor.parents[0];
+  const {foreignKeys,...old}=d;
+  const {parents,...oldRequest}=create;
+  expect(()=>createRequest('sqlite',oldRequest as never,false)).toThrow();
+  expect(()=>createStatements('sqlite',target,old as never)).toThrow();
+  for(const item of [{...fk,columns:[]},{...fk,table:'other.catalog'},{...fk,onUpdate:'CASCADE; DROP'},
+    {...fk,references:['missing']},{...fk,references:['sku','sku']},{...fk,extra:'hidden'}]) {
+    expect(()=>createStatements('sqlite',target,{...d,foreignKeys:[item]} as never)).toThrow();
+  }
+  for (const parents of [[],[parent,parent],[{...parent,table:'other'}],[{...parent,identity:'bad'}],
+    [{...parent,definition:{...definition,primaryKey:['sku','store']}}],[{...parent,extra:1}]]){
+    expect(()=>createRequest('sqlite',{...visitor,parents} as never,false)).toThrow();
+  }
+  const self={...fk,table:target.table};
+  expect(createStatements('sqlite',target,{...d,foreignKeys:[self]}).sql).toContain('REFERENCES "stock"');
+  expect(()=>createStatements('postgresql',{...target,schema:'store'},{...d,primaryKey:[],
+    foreignKeys:[self],indexes:[{name:'ux_late',columns:['store','sku'],unique:true}]})).toThrow();
 });

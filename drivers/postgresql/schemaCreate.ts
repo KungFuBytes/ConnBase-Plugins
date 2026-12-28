@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { Client } from 'pg';
-import { qualifyTable } from '../../sdk/driver';
-import { createStatements, type CreateDefault, type CreateDefinition, type CreateRequest, type CreateResult } from '../schemaCreate';
+import { qualifyTable, type ForeignKeyMeta } from '../../sdk/driver';
+import { createStatements, type CreateAction, type CreateDefault, type CreateDefinition,
+  type CreateForeignKey, type CreateRequest, type CreateResult } from '../schemaCreate';
 import { schemaDigest } from '../schemaSession';
 import { lockedSchemaWork } from './schemaSession';
 
@@ -8,7 +10,9 @@ import { lockedSchemaWork } from './schemaSession';
 // Reject semantics which cannot be represented by CreateDefinition, including options that
 // TableStructure intentionally omits. All checks use the same locked, schema-qualified table.
 const ordinary = `
-  SELECT t.oid, ARRAY(SELECT conname::text FROM pg_constraint WHERE conrelid=t.oid AND contype='u') AS unique_constraints
+  SELECT t.oid, has_table_privilege(t.oid,'REFERENCES') AS can_reference,
+    (SELECT count(*)::integer FROM pg_constraint WHERE conrelid=t.oid AND contype='f') AS foreign_count,
+    ARRAY(SELECT conname::text FROM pg_constraint WHERE conrelid=t.oid AND contype='u') AS unique_constraints
   FROM pg_catalog.pg_class t JOIN pg_am am ON am.oid=t.relam
   WHERE t.oid=$1::regclass AND am.amname='heap' AND t.reloptions IS NULL
     AND current_setting('server_encoding')<>'SQL_ASCII'
@@ -33,11 +37,11 @@ const ordinary = `
         OR EXISTS (SELECT 1 FROM unnest(a.attoptions) v WHERE v !~ '^pg_attver=[0-9]+$')
         OR col_description(t.oid,a.attnum) IS NOT NULL))
     AND NOT EXISTS (
-      SELECT 1 FROM pg_constraint c WHERE c.confrelid=t.oid OR (c.conrelid=t.oid AND (
-        c.contype NOT IN ('p','u') OR (c.contype='p' AND c.conname<>t.relname||'_pkey')
+      SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND (
+        c.contype NOT IN ('p','u','f') OR (c.contype='p' AND c.conname<>t.relname||'_pkey')
         OR c.condeferrable OR c.condeferred OR NOT c.convalidated OR NOT c.conislocal OR c.coninhcount<>0
         OR c.conparentid<>0 OR obj_description(c.oid,'pg_constraint') IS NOT NULL
-        OR NOT EXISTS (SELECT 1 FROM pg_index own JOIN pg_class backing ON backing.oid=own.indexrelid
+        OR (c.contype<>'f' AND NOT EXISTS (SELECT 1 FROM pg_index own JOIN pg_class backing ON backing.oid=own.indexrelid
                        WHERE own.indrelid=t.oid AND own.indexrelid=c.conindid AND backing.relname=c.conname
                          AND own.indisunique AND own.indisprimary=(c.contype='p')
                          AND c.conkey=ARRAY(SELECT unnest(own.indkey))))))
@@ -58,7 +62,7 @@ const ordinary = `
                         OR col_description(idx.oid,x.attnum) IS NOT NULL))
         OR (i.indisprimary AND NOT EXISTS (
               SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='p' AND c.conindid=idx.oid))
-        OR EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid=idx.oid AND c.conrelid<>t.oid)
+        OR EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid=idx.oid AND c.conrelid<>t.oid AND c.contype<>'f')
         OR EXISTS (
           SELECT 1 FROM unnest(i.indkey) WITH ORDINALITY k(num,pos)
           LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
@@ -66,6 +70,67 @@ const ordinary = `
           WHERE k.num<=0 OR i.indoption[k.pos::integer-1]<>0 OR i.indcollation[k.pos::integer-1]<>a.attcollation
             OR pg_get_indexdef(idx.oid,k.pos::integer,false)<>quote_ident(a.attname)
             OR op.opcdefault IS NOT TRUE OR op.opcnamespace<>'pg_catalog'::regnamespace)))`;
+
+// Only outgoing constraints belong to this table. An incoming FK is recreated
+// with its child. The referenced index must prove the exact ordered parent key.
+const foreignEvidence = `
+  SELECT fk.conname, fk.confdeltype, fk.confupdtype, parent.relname, cardinality(fk.conkey) AS width,
+    (current_setting('session_replication_role')='origin' AND fk.confmatchtype='s'
+     AND coalesce((to_jsonb(fk)->>'conenforced')::boolean,true)
+     AND NOT coalesce((to_jsonb(fk)->>'conperiod')::boolean,false)
+     AND to_jsonb(fk)->>'confdelsetcols' IS NULL
+     AND parent.relnamespace=child.relnamespace AND parent.relkind='r'
+     AND parent.relpersistence='p' AND NOT parent.relispartition
+     AND idx.indrelid=parent.oid AND idx.indisunique AND idx.indisvalid AND idx.indimmediate
+     AND idx.indnatts=idx.indnkeyatts AND am.amname='btree'
+     AND idx.indisready AND idx.indislive AND idx.indexprs IS NULL AND idx.indpred IS NULL
+     AND NOT coalesce((to_jsonb(idx)->>'indnullsnotdistinct')::boolean,false)
+     AND cardinality(fk.conkey)=cardinality(fk.confkey) AND fk.confkey=ARRAY(SELECT unnest(idx.indkey))
+     AND NOT EXISTS (
+       SELECT 1 FROM generate_subscripts(fk.conkey,1) k(pos)
+       LEFT JOIN pg_attribute a ON a.attrelid=child.oid AND a.attnum=fk.conkey[k.pos]
+       LEFT JOIN pg_attribute b ON b.attrelid=parent.oid AND b.attnum=fk.confkey[k.pos]
+       LEFT JOIN pg_opclass op ON op.oid=idx.indclass[k.pos-1]
+       WHERE a.attnum IS NULL OR b.attnum IS NULL OR a.attisdropped OR b.attisdropped
+         OR op.opcdefault IS NOT TRUE OR op.opcnamespace<>'pg_catalog'::regnamespace
+         OR idx.indoption[k.pos-1]<>0 OR idx.indcollation[k.pos-1]<>b.attcollation
+         OR a.atttypid<>b.atttypid OR a.atttypmod<>b.atttypmod OR a.attcollation<>b.attcollation
+         OR b.attgenerated<>'' OR b.attidentity<>'')
+     AND (SELECT count(*)=4 AND count(DISTINCT tr.tgfoid)=4 AND bool_and(
+            tr.tgenabled='O' AND tr.tgisinternal AND NOT tr.tgdeferrable AND NOT tr.tginitdeferred
+            AND tr.tgconstrindid=fk.conindid AND fn.pronamespace='pg_catalog'::regnamespace
+            AND ((tr.tgrelid=child.oid AND tr.tgconstrrelid=parent.oid
+                  AND fn.proname IN ('RI_FKey_check_ins','RI_FKey_check_upd'))
+              OR (tr.tgrelid=parent.oid AND tr.tgconstrrelid=child.oid
+                  AND fn.proname ~ '^RI_FKey_(noaction|restrict|cascade|setnull|setdefault)_(del|upd)$')))
+          FROM pg_trigger tr JOIN pg_proc fn ON fn.oid=tr.tgfoid WHERE tr.tgconstraint=fk.oid)) AS supported
+  FROM pg_catalog.pg_constraint fk
+  JOIN pg_class child ON child.oid=fk.conrelid JOIN pg_class parent ON parent.oid=fk.confrelid
+  JOIN pg_index idx ON idx.indexrelid=fk.conindid
+  JOIN pg_class backing ON backing.oid=idx.indexrelid JOIN pg_am am ON am.oid=backing.relam
+  WHERE fk.conrelid=$1::regclass AND fk.contype='f'`;
+
+const actions = new Map<string, CreateAction>([
+  ['a','NO ACTION'], ['r','RESTRICT'], ['c','CASCADE'], ['n','SET NULL'], ['d','SET DEFAULT'],
+]);
+async function references(db: Client, target: string, parts: ForeignKeyMeta[], count: number): Promise<CreateForeignKey[]> {
+  if (!Number.isInteger(count) || count !== new Set(parts.map(p => p.name)).size || count > 32) throw Error();
+  if (!count) return [];
+  const { rows } = await db.query(foreignEvidence, [target]);
+  if (rows.length !== count) throw Error();
+  const keys = new Map<string, CreateForeignKey>();
+  for (const row of rows) {
+    const onDelete = actions.get(row.confdeltype), onUpdate = actions.get(row.confupdtype);
+    // schema-session emits each pair in conkey/confkey subscript order.
+    const pairs = parts.filter(p => p.name === row.conname);
+    if (row.supported !== true || !onDelete || !onUpdate || keys.has(row.conname) ||
+        pairs.length !== row.width || pairs.some(p => p.referencedTable !== row.relname)) throw Error();
+    keys.set(row.conname, { name: row.conname, table: row.relname, onDelete, onUpdate,
+      columns: pairs.map(p => p.column), references: pairs.map(p => p.referencedColumn) });
+  }
+  if (parts.some(p => !keys.has(p.name))) throw Error();
+  return [...keys.keys()].sort().map(name => keys.get(name)!);
+}
 
 // pg_get_expr omits implicit assignment casts, but decorates negative and wide
 // constants with their scalar type. Never evaluate the expression or reuse it as SQL.
@@ -84,7 +149,7 @@ function constant(type: string, expression: string | null): CreateDefault | null
   throw Error();
 }
 
-async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
+async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, parent = false) {
   const { database, schema, table } = req;
   const target = qualifyTable(table, 'postgresql', database, schema);
   let result!: Extract<CreateResult, {kind:'source'}>;
@@ -94,9 +159,13 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
     const primary = indexes.filter(i => i.primary);
     const secondary = indexes.filter(i => !i.primary);
     if (primary.length > 1 || primary.some(i => !i.unique || i.name !== table + '_pkey') ||
-        secondary.some(i => !i.unique && !addableIndexes.includes(i.name)) || foreignKeys.length) throw Error();
+        secondary.some(i => !i.unique && !addableIndexes.includes(i.name))) throw Error();
     const { rows } = await db.query(ordinary, [target]);
-    if (rows.length !== 1 || !Array.isArray(rows[0].unique_constraints)) throw Error();
+    if (rows.length !== 1 || !Array.isArray(rows[0].unique_constraints) ||
+        (parent && rows[0].can_reference !== true)) throw Error();
+    // Parent receipts belong to new empty tables in this deployment. Keep
+    // the exclusive lock while verifying that no other writer has used one.
+    if (parent && (await db.query('SELECT 1 FROM ONLY ' + target + ' LIMIT 1')).rows.length) throw Error();
     // A UNIQUE constraint owns an index of the same name. The catalog query
     // verifies ownership and key order, so do not emit the backing index twice.
     const constraints = new Set<string>(rows[0].unique_constraints);
@@ -109,6 +178,7 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
       columns: columns.map(({name,type,nullable,defaultValue}) => ({
         name, type, nullable, defaultValue: constant(type, defaultValue),
       })), primaryKey,
+      foreignKeys: await references(db, target, foreignKeys, rows[0].foreign_count),
       uniqueConstraints: secondary.filter(i => constraints.has(i.name)).map(({ name, columns }) => ({ name, columns }))
         .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
       // Catalog order reflects OIDs. Sort names only, never the keys inside each index.
@@ -139,11 +209,12 @@ async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'sour
     FROM pg_catalog.pg_database d JOIN pg_namespace n ON n.nspname=$2
     WHERE d.datname=current_database() AND d.datname=$1 AND has_schema_privilege(n.oid,'USAGE')
       AND current_setting('server_encoding')<>'SQL_ASCII'
+      AND (NOT $6::boolean OR current_setting('session_replication_role')='origin')
       AND has_schema_privilege(n.oid,'CREATE') AND NOT pg_is_other_temp_schema(n.oid)
       AND NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtenabled<>'D'
                       AND (evttags IS NULL OR 'CREATE TABLE'=ANY(evttags)
                            OR ($5::boolean AND 'CREATE INDEX'=ANY(evttags))))`,
-  [req.database, req.schema, req.table, names, names.length > 1]);
+  [req.database, req.schema, req.table, names, names.length > 1, req.definition.foreignKeys.length > 0]);
   if (rows.length !== 1 || rows[0].occupied !== occupied ||
       rows[0].relations !== (occupied ? names.length : 0)) throw Error();
   const { dbid, namespace, nspowner, nspacl, role, started, port } = rows[0];
@@ -170,6 +241,14 @@ export async function postgresCreate(db: Client, req: CreateRequest, signal: Abo
   signal.throwIfAborted();
   if (req.action === 'probe') return { kind: 'missing', identity: proof, ...statements };
   if (req.expected !== proof || !sameStatements(statements, req)) throw Error();
+  // External parents can be missing at probe time. createRequest checks the
+  // exact list and key mappings. Lock and compare every parent in this very
+  // transaction before the first CREATE, retaining each lock until commit.
+  for (const parent of req.parents) {
+    signal.throwIfAborted();
+    const actual = await readTable(db, { ...req, table: parent.table }, signal, true);
+    if (actual.identity !== parent.identity || !isDeepStrictEqual(actual.definition, parent.definition)) throw Error();
+  }
   // The adapter holds one transaction through the entire sequence and the final inspection.
   for (const text of [statements.sql, ...statements.indexSql]) {
     signal.throwIfAborted();
