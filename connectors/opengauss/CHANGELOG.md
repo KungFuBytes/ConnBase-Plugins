@@ -1,5 +1,9 @@
 # openGauss 更新记录
 
+## 2.0.11
+
+同步 PostgreSQL 共用驱动中的追加主键校验，排除索引附加列。
+
 ## 2.0.10
 
 同步 PostgreSQL 共用驱动。openGauss 的目录浏览方式保持不变。

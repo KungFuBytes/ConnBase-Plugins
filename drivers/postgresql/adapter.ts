@@ -41,6 +41,15 @@ const transferTypes = {
       ? (text:string)=>text : types.getTypeParser(oid,format)) as typeof types.getTypeParser,
 };
 
+// pg_index.indkey also lists INCLUDE columns. Only the first indnkeyatts
+// positions identify rows, both for append readback and for locked updates.
+const verifiedPrimaryKeySql =
+  'SELECT a.attname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indrelid=c.oid ' +
+  'CROSS JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY k(attnum,ord) ' +
+  'JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum ' +
+  "WHERE c.oid=$1::regclass AND c.relkind='r' AND NOT c.relrowsecurity AND i.indisprimary " +
+  'AND i.indisvalid AND i.indisready AND i.indimmediate AND k.ord <= i.indnkeyatts';
+
 export class PostgresAdapter implements SqlAdapter {
   readonly capabilities: Readonly<Record<string, unknown>>;
   private readonly manual = new ManualSessions();
@@ -132,10 +141,7 @@ export class PostgresAdapter implements SqlAdapter {
       'SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal '+
       'UNION ALL SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class=$1::regclass LIMIT 1',[target]);
     if (hooks.rows.length) throw Error('不支持带触发器或重写规则的目标表。');
-    const pk = await db.query(
-      "SELECT a.attname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indrelid=c.oid "+
-      "JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=ANY(i.indkey) "+
-      "WHERE c.oid=$1::regclass AND c.relkind='r' AND i.indisprimary", [target]);
+    const pk = await db.query(verifiedPrimaryKeySql, [target]);
     verifyFields(pk.rows.map(r=>String(r.attname)).sort(),[...req.keys].sort());
     await produce(verifiedBatches('postgresql',req,
       async (text,values) => (await db.query({text,values})).rowCount ?? -1,
@@ -156,13 +162,7 @@ export class PostgresAdapter implements SqlAdapter {
         "UNION ALL SELECT 1 FROM pg_catalog.pg_constraint WHERE confrelid=$1::regclass AND confupdtype IN ('c','n','d') " +
         "UNION ALL SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=$1::regclass AND attgenerated<>'' LIMIT 1", [target]);
       if (unsafe.rows.length) throw Error('不支持带触发器、重写规则、继承、级联更新或生成列的目标表。');
-      // INCLUDE columns are not part of the logical primary key.
-      const pk = await db.query(
-        'SELECT a.attname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index i ON i.indrelid=c.oid ' +
-        'CROSS JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY k(attnum,ord) ' +
-        'JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum=k.attnum ' +
-        "WHERE c.oid=$1::regclass AND c.relkind='r' AND NOT c.relrowsecurity AND i.indisprimary " +
-        'AND i.indisvalid AND i.indisready AND i.indimmediate AND k.ord <= i.indnkeyatts', [target]);
+      const pk = await db.query(verifiedPrimaryKeySql, [target]);
       verifyFields(pk.rows.map(row => String(row.attname)).sort(), [...req.keys].sort());
       await mergeBatches('postgresql', req, produce, observe, signal, {
         async select(text, values) {
