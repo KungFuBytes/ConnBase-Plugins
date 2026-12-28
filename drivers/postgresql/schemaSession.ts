@@ -86,7 +86,7 @@ async function relation(db: Client, req: SchemaRequest) {
   return rows[0];
 }
 
-async function inspectTable(db: Client, req: SchemaRequest, oid: number): Promise<SchemaInspection> {
+async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: 'all' | 'reference'): Promise<SchemaInspection> {
   const rel = await relation(db, req);
   if (rel.oid !== oid) throw Error('目标表身份已改变。');
   // Use catalog types and attnums instead of parsing SQL or guessing a primary key by its name.
@@ -159,8 +159,14 @@ async function inspectTable(db: Client, req: SchemaRequest, oid: number): Promis
       referencedSchema: c.ref_schema, referencedColumn: c.ref_col,
     })),
   };
+  // Each child adds an incoming FK. Only the parent-reference proof excludes
+  // these; keep the parent's own constraints (including self-references).
+  const revision = scope === 'reference'
+    ? schemaDigest('postgresql-reference', identity, rel, attrs, indexes,
+      constraints.filter(c => c.contype !== 'f' || c.conrelid === oid))
+    : schemaDigest(identity, rel, attrs, indexes, constraints);
   return {
-    structure, identity, revision: schemaDigest(identity, rel, attrs, indexes, constraints),
+    structure, identity, revision,
     // Preserve internal attribute versions in the revision, but do not treat them as user options.
     addableColumns: attrs.filter(a => a.plain && !a.compression && !a.attacl && a.comment === null &&
       (!a.attoptions || a.attoptions.every((option: string) => /^pg_attver=\d+$/.test(option))) &&
@@ -172,7 +178,7 @@ async function inspectTable(db: Client, req: SchemaRequest, oid: number): Promis
 }
 
 export async function lockedSchemaWork(db: Client, req: SchemaRequest, work: Parameters<SqlSchemaSession>[1],
-  signal: AbortSignal): Promise<void> {
+  signal: AbortSignal, scope: 'all' | 'reference' = 'all'): Promise<void> {
   if (!req.write) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
   await db.query('SET LOCAL search_path = pg_catalog');
   await db.query("SET LOCAL lock_timeout = '5s'");
@@ -181,7 +187,7 @@ export async function lockedSchemaWork(db: Client, req: SchemaRequest, work: Par
   await db.query('LOCK TABLE ONLY ' + table + (req.write ? ' IN ACCESS EXCLUSIVE MODE' : ' IN ACCESS SHARE MODE'));
   const { oid } = await relation(db, req);
   await withSchemaWork('postgresql', req, work, signal, {
-    inspect: () => inspectTable(db, req, oid),
+    inspect: () => inspectTable(db, req, oid, scope),
     async execute(text, step) {
       const result = await db.query(text);
       if (result.command !== (step.kind === 'column' ? 'ALTER' : 'CREATE') || (await relation(db, req)).oid !== oid) {

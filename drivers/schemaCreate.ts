@@ -15,14 +15,17 @@ export type CreateDefinition = {
   foreignKeys:CreateForeignKey[];
   mysql?:{charset:string;collation:string};
 };
-export type CreateParent = {table:string;identity:string;definition:CreateDefinition};
+export type CreateParent = {table:string;identity:string;definition:CreateDefinition} &
+  ({kind:'created'} | {kind:'existing';revision:string});
 export type CreateRequest = {database:string;schema?:string;table:string} & (
   | {action:'source'}
+  | {action:'reference'}
   | {action:'probe';definition:CreateDefinition}
   | {action:'create';definition:CreateDefinition;expected:string;sql:string;indexSql:string[];parents:CreateParent[]}
 );
 export type CreateResult =
   | {kind:'source';identity:string;revision:string;definition:CreateDefinition}
+  | {kind:'reference';identity:string;revision:string;definition:CreateDefinition}
   | {kind:'missing';identity:string;sql:string;indexSql:string[]}
   | {kind:'created';identity:string;definition:CreateDefinition;rows:0};
 export type SqlSchemaCreate=(input:CreateRequest,signal:AbortSignal)=>Promise<CreateResult>;
@@ -212,17 +215,19 @@ export function createRequest(engine:Engine,input:CreateRequest,readOnly:boolean
   const req=structuredClone(input);
   const {action,database,schema,table}=req;
   const keys=['action','database','table',...(Object.hasOwn(req,'schema')?['schema']:[])];
-  requireValid(action==='source'||action==='probe'||action==='create');
-  shape(req,action==='source'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql','indexSql','parents']);
+  requireValid(action==='source'||action==='reference'||action==='probe'||action==='create');
+  shape(req,action==='source'||action==='reference'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql','indexSql','parents']);
   schemaRequest(engine,{database,schema,table,write:action!=='source'},readOnly);
-  if (action!=='source') {
+  if (action==='probe'||action==='create') {
     const {sql,indexSql}=createStatements(engine,req,req.definition);
     if (action==='create') {
       array(req.parents,32);
       const parents=[...new Set(req.definition.foreignKeys.map(k=>k.table).filter(name=>name!==table))];
       requireValid(parents.length===req.parents.length);
       for(const [i,p] of req.parents.entries()) {
-        shape(p,['table','identity','definition']);
+        requireValid(p?.kind==='created'||p?.kind==='existing');
+        shape(p,['kind','table','identity','definition',...(p.kind==='existing'?['revision']:[])]);
+        if(p.kind==='existing')requireValid(typeof p.revision==='string' && /^[a-f0-9]{64}$/.test(p.revision));
         requireValid(p.table===parents[i] && typeof p.identity==='string' && /^[a-f0-9]{64}$/.test(p.identity));
         createStatements(engine,{database,schema,table:p.table},p.definition);
         for(const key of req.definition.foreignKeys)if(key.table===p.table)validateParent(engine,req.definition,key,p.definition);

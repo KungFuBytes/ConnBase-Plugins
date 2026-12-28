@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Client } from 'pg';
 import { qualifyTable, type ForeignKeyMeta } from '../../sdk/driver';
-import { createStatements, type CreateAction, type CreateDefault, type CreateDefinition,
+import { createStatements, type CreateAction, type CreateDefault, type CreateDefinition, type CreateParent,
   type CreateForeignKey, type CreateRequest, type CreateResult } from '../schemaCreate';
 import { schemaDigest } from '../schemaSession';
 import { lockedSchemaWork } from './schemaSession';
@@ -149,7 +149,7 @@ function constant(type: string, expression: string | null): CreateDefault | null
   throw Error();
 }
 
-async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, parent = false) {
+async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, parent?: CreateParent['kind']) {
   const { database, schema, table } = req;
   const target = qualifyTable(table, 'postgresql', database, schema);
   let result!: Extract<CreateResult, {kind:'source'}>;
@@ -163,9 +163,9 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, pa
     const { rows } = await db.query(ordinary, [target]);
     if (rows.length !== 1 || !Array.isArray(rows[0].unique_constraints) ||
         (parent && rows[0].can_reference !== true)) throw Error();
-    // Parent receipts belong to new empty tables in this deployment. Keep
-    // the exclusive lock while verifying that no other writer has used one.
-    if (parent && (await db.query('SELECT 1 FROM ONLY ' + target + ' LIMIT 1')).rows.length) throw Error();
+    // Only newly created parents must still be empty. Never read business rows
+    // from existing parents, even when checking them under the write lock.
+    if (parent === 'created' && (await db.query('SELECT 1 FROM ONLY ' + target + ' LIMIT 1')).rows.length) throw Error();
     // A UNIQUE constraint owns an index of the same name. The catalog query
     // verifies ownership and key order, so do not emit the backing index twice.
     const constraints = new Set<string>(rows[0].unique_constraints);
@@ -187,13 +187,13 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, pa
     };
     createStatements('postgresql', req, definition);
     result = { kind: 'source', identity, revision, definition };
-  }, signal);
+  }, signal, parent === 'existing' ? 'reference' : 'all');
   return result;
 }
 
 // Prove the database and schema, not a global catalog revision. Creating a sibling table
 // must leave this proof valid. A missing name cannot be locked: CREATE itself is the arbiter.
-async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'source' }>,
+async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'source' | 'reference' }>,
     statements: ReturnType<typeof createStatements>, occupied: boolean) {
   const names = [req.table, ...req.definition.indexes.map(i => i.name), ...req.definition.uniqueConstraints.map(i => {
     if (i.name === null) throw Error();
@@ -234,6 +234,10 @@ export async function postgresCreate(db: Client, req: CreateRequest, signal: Abo
   // those same bytes but leave a different string stored in the database.
   await db.query("SET LOCAL client_encoding = 'UTF8'");
   if (req.action === 'source') return readTable(db, req, signal);
+  if (req.action === 'reference') {
+    const parent = await readTable(db, req, signal, 'existing');
+    return { ...parent, kind: 'reference' };
+  }
   const statements = createStatements('postgresql', req, req.definition);
   await db.query('SET LOCAL search_path = pg_catalog');
   await db.query("SET LOCAL lock_timeout = '5s'");
@@ -246,8 +250,9 @@ export async function postgresCreate(db: Client, req: CreateRequest, signal: Abo
   // transaction before the first CREATE, retaining each lock until commit.
   for (const parent of req.parents) {
     signal.throwIfAborted();
-    const actual = await readTable(db, { ...req, table: parent.table }, signal, true);
-    if (actual.identity !== parent.identity || !isDeepStrictEqual(actual.definition, parent.definition)) throw Error();
+    const actual = await readTable(db, { ...req, table: parent.table }, signal, parent.kind);
+    if (actual.identity !== parent.identity || (parent.kind === 'existing' && actual.revision !== parent.revision) ||
+        !isDeepStrictEqual(actual.definition, parent.definition)) throw Error();
   }
   // The adapter holds one transaction through the entire sequence and the final inspection.
   for (const text of [statements.sql, ...statements.indexSql]) {

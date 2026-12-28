@@ -13,6 +13,7 @@ const probe={...table,action:'probe' as const,definition};
 const indexed={...definition,columns:['id','slot','catalog'].map(name=>({name,type:'int',nullable:false,defaultValue:null})),
   indexes:[{name:'Z_slot',columns:['slot','id'],unique:false},{name:'a_catalog',columns:['catalog'],unique:false}]};
 const source={...table,action:'source' as const};
+const reference={action:'reference' as const,database:table.database,table:'parents'};
 function ordinaryCatalog() {
   const key=(INDEX_NAME:string,COLUMN_NAME:string,SEQ_IN_INDEX=1)=>({
     INDEX_NAME,COLUMN_NAME,SEQ_IN_INDEX,NON_UNIQUE:INDEX_NAME==='PRIMARY'?0:1,COLLATION:'A',SUB_PART:null,
@@ -31,7 +32,7 @@ function fixture(readOnly=false){
   const adapter=new MysqlAdapter({type:'mysql',readOnly} as ConnectionConfig,'127.0.0.1',0);
   Object.assign(adapter,{pool:{},controlOptions:{}});
   const options={available:true,occupied:false,warning:false,server:'a',lost:false,partial:0,visible:1,generated:0,
-    references:true,foreignChecks:1,collision:'',incoming:false,parentHasRows:false,afterWrite:()=>{},
+    canCreate:true,references:true,foreignChecks:1,collision:'',incoming:false,parentHasRows:false,afterWrite:()=>{},
     mode:'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',innodbStrict:1,requirePk:0};
   const catalog=ordinaryCatalog(),parent=ordinaryCatalog();
   parent.ddl=parent.ddl.replace('`items`','`parents`').replace('KEY `Z_slot`','UNIQUE KEY `Z_slot`');
@@ -44,7 +45,8 @@ function fixture(readOnly=false){
       if(/sql_mode|innodb_strict_mode|sql_require_primary_key|foreign_key_checks/i.test(sql))throw Error('Unexpected SET');
       return [[]];
     }
-    if(sql.includes('SCHEMA_PRIVILEGES'))return [options.available?[{privilege:'SELECT'},{privilege:'CREATE'},{privilege:'TRIGGER'},
+    if(sql.includes('SCHEMA_PRIVILEGES'))return [options.available?[{privilege:'SELECT'},{privilege:'TRIGGER'},
+      ...(options.canCreate?[{privilege:'CREATE'}]:[]),
       ...(options.references?[{privilege:'REFERENCES'}]:[])]:[]];
     if(sql.includes('information_schema.SCHEMATA'))return [[{server_id:options.server,db_name:'shop',fold:1,
       partial:options.partial,visible_pk:options.visible,automatic_pk:options.generated,
@@ -101,13 +103,14 @@ function foreignFixture(){
   catalog.ddl=catalog.ddl.replace('\n) ENGINE=',',\n  '+
     'CONSTRAINT `a_self` FOREIGN KEY (`catalog`) REFERENCES `items` (`id`) ON DELETE CASCADE,\n  '+
     'CONSTRAINT `Z_pair` FOREIGN KEY (`slot`, `id`) REFERENCES `parents` (`slot`, `id`) ON UPDATE RESTRICT\n) ENGINE=');
-  async function plan(){
+  async function plan(kind:'created'|'existing'='created'){
     const result=await f.call({...probe,definition:child},signal);
     if(result.kind!=='missing')throw Error('Missing probe');
-    const parent=await f.call({...source,table:'parents'},signal);
-    if(parent.kind!=='source')throw Error('Missing parent');
+    const parent=await f.call(kind==='created'?{...source,table:'parents'}:reference,signal);
+    if(parent.kind!=='source'&&parent.kind!=='reference')throw Error('Missing parent');
+    const proof={table:'parents',identity:parent.identity,definition:parent.definition};
     return {...table,action:'create' as const,definition:child,expected:result.identity,sql:result.sql,indexSql:result.indexSql,
-      parents:[{table:'parents',identity:parent.identity,definition:parent.definition}]};
+      parents:[kind==='created'?{...proof,kind}:{...proof,kind,revision:parent.revision}]};
   }
   return {...f,plan};
 }
@@ -162,6 +165,63 @@ it('rechecks constraint names, incoming references, session checks and REFERENCE
     await expect(call(req,signal)).rejects.toThrow();
   }
   expect(writes()).toHaveLength(0);
+});
+
+it('reads an existing parent without CREATE but requires REFERENCES, checked foreign keys and a valid definition',async()=>{
+  const {call,options,parent,writes,run}=fixture();
+  options.canCreate=false;
+  options.parentHasRows=true;
+  const snapshot=await call({...source,table:'parents'},signal);
+  run.mockClear();
+  expect(await call(reference,signal)).toEqual({...snapshot,kind:'reference'});
+  const statements=run.mock.calls.map(([input])=>typeof input==='string'?input:input.sql);
+  expect(statements).toContain('START TRANSACTION READ ONLY');
+  expect(statements).toContain('SELECT 1 FROM `shop`.`parents` LIMIT 0');
+  for(const sql of statements) expect(sql).toMatch(/^(?:SET SESSION lock_wait_timeout=10, SESSION sql_quote_show_create=1$|START TRANSACTION READ ONLY$|SELECT |SHOW CREATE TABLE |WITH principals\()/);
+  await expect(call({...reference,definition} as never,signal)).rejects.toThrow();
+  options.references=false;
+  await expect(call(reference,signal)).rejects.toThrow();
+  expect(await call({...source,table:'parents'},signal)).toEqual(snapshot);
+  options.references=true;
+  options.foreignChecks=0;
+  await expect(call(reference,signal)).rejects.toThrow();
+  options.foreignChecks=1;
+  parent.ddl+=' COMMENT=\'unverified\'';
+  await expect(call(reference,signal)).rejects.toThrow();
+  expect(writes()).toHaveLength(0);
+});
+
+it('allows rows only for an explicitly existing parent and rejects untyped, missing or stale proofs before DDL',async()=>{
+  const {call,plan,run,writes,options}=foreignFixture();
+  options.parentHasRows=true;
+  const req=await plan('existing');
+  const {identity,definition,table}=req.parents[0];
+  const legacy={identity,definition,table};
+  for(const proof of [legacy,{...legacy,kind:'existing'}, {...legacy,kind:'created',revision:'c'.repeat(64)},
+    {...req.parents[0],identity:'b'.repeat(64)}, {...req.parents[0],revision:'c'.repeat(64)}]){
+    await expect(call({...req,parents:[proof]} as never,signal)).rejects.toThrow();
+  }
+  expect(writes()).toHaveLength(0);
+  run.mockClear();
+  expect(await call(req,signal)).toMatchObject({kind:'created',definition:child,rows:0});
+  const reads=run.mock.calls.filter(([sql])=>sql==='SELECT 1 FROM `shop`.`parents` LIMIT 0');
+  expect(reads).toHaveLength(2);
+  expect(writes()).toHaveLength(1);
+});
+
+it.each(['before','after'])('verifies an existing parent revision %s CREATE even when the normalized definition is unchanged',async when=>{
+  const {call,plan,parent,writes,options}=foreignFixture();
+  const req=await plan('existing');
+  const change=()=>{parent.ddl=parent.ddl.replace(' COLLATE=utf8mb4_bin','');};
+  if(when==='before')change();
+  else options.afterWrite=change;
+  await expect(call(req,signal)).rejects.toThrow(when==='before'?/^无法核实 MySQL/:/^提交结果未知/);
+  const current=await call(reference,signal);
+  if(current.kind!=='reference'||req.parents[0].kind!=='existing')throw Error('Missing parent reference');
+  expect(current.identity).toBe(req.parents[0].identity);
+  expect(current.definition).toEqual(req.parents[0].definition);
+  expect(current.revision).not.toBe(req.parents[0].revision);
+  expect(writes()).toHaveLength(when==='before'?0:1);
 });
 
 it.each(['before','after'])('requires an empty deployment parent %s CREATE without requiring the source to be empty',async when=>{
@@ -496,8 +556,10 @@ it('requires visibility and an unoccupied namespace both before and after previe
   }
   expect(writes()).toHaveLength(3);
 });
-it('refuses new tables on a read-only connection',async()=>{
-  const {call,writes}=fixture(true);
+it('refuses target probes and parent references on a read-only connection',async()=>{
+  const {call,writes,run}=fixture(true);
   await expect(call(probe,signal)).rejects.toThrow(/只读/);
+  await expect(call(reference,signal)).rejects.toThrow(/只读/);
+  expect(run).not.toHaveBeenCalled();
   expect(writes()).toEqual([]);
 });

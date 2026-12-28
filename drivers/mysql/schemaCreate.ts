@@ -24,12 +24,14 @@ async function namespace(db:Connection,req:CreateRequest) {
   // Partial revokes invalidate a positive-grants-only proof. Hidden or generated
   // keys can make a successful CREATE silently differ from the reviewed definition.
   requireValid(String(info.partial)==='0' && String(info.visible_pk)==='1');
-  if (req.action!=='source') {
+  if (req.action!=='source') requireValid(String(info.foreign_checks)==='1');
+  const writing=req.action==='probe'||req.action==='create';
+  if (writing) {
     // A warning about a shortened index can arrive after the implicit commit.
     // Recheck the actual CREATE session even when the preview was strict.
     const modes=typeof info.sql_modes==='string'?info.sql_modes.split(','):[];
     requireValid((modes.includes('STRICT_ALL_TABLES') || modes.includes('STRICT_TRANS_TABLES')) &&
-      String(info.innodb_strict)==='1' && String(info.foreign_checks)==='1');
+      String(info.innodb_strict)==='1');
     if (!req.definition.primaryKey.length) {
       requireValid(String(info.automatic_pk)==='0' && String(info.require_pk)==='0');
     }
@@ -44,10 +46,8 @@ async function namespace(db:Connection,req:CreateRequest) {
     'SELECT r.PRIVILEGE_TYPE AS privilege FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee',
     [database]);
   const required=['SELECT','TRIGGER'];
-  if(req.action!=='source'){
-    required.push('CREATE');
-    if(req.definition.foreignKeys.length) required.push('REFERENCES');
-  }
+  if(writing) required.push('CREATE');
+  if(req.action==='reference'||(writing && req.definition.foreignKeys.length)) required.push('REFERENCES');
   requireValid(required.every(p=>rights.some(r=>r.privilege===p)));
   return info;
 }
@@ -70,7 +70,7 @@ function inlineKeys(req:CreateRequest,definition:CreateDefinition) {
   return statements;
 }
 
-async function missing(db:Connection,req:Exclude<CreateRequest,{action:'source'}>) {
+async function missing(db:Connection,req:Extract<CreateRequest,{action:'probe'|'create'}>) {
   const ns=await namespace(db,req);
   const {database,table,definition}=req;
   requireValid(!(await read(db,'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
@@ -233,9 +233,11 @@ async function inspectLocked(db:Connection,req:CreateRequest,empty:boolean) {
 
 async function verifyParents(db:Connection,req:Extract<CreateRequest,{action:'create'}>) {
   for(const parent of req.parents) {
-    // Parents are fresh targets from this deployment, unlike the source tables.
-    const actual=await inspectLocked(db,{action:'source',database:req.database,table:parent.table},true);
+    // Only a separately reviewed, revision-bound parent may already have rows.
+    requireValid(parent.kind==='created'||parent.kind==='existing');
+    const actual=await inspectLocked(db,{action:'reference',database:req.database,table:parent.table},parent.kind==='created');
     requireValid(parent.identity===actual.identity && isDeepStrictEqual(parent.definition,actual.definition));
+    if(parent.kind==='existing') requireValid(parent.revision===actual.revision);
   }
 }
 
@@ -251,12 +253,13 @@ export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequ
   try {
     signal.throwIfAborted();
     await db.query('SET SESSION lock_wait_timeout=10, SESSION sql_quote_show_create=1');
-    if (req.action==='source') {
+    if (req.action==='source'||req.action==='reference') {
       await db.query('START TRANSACTION READ ONLY');
       const source=await inspectLocked(db,req,false);
       await db.rollback();
+      requireValid(!lost);
       signal.throwIfAborted();
-      return {kind:'source',...source};
+      return {kind:req.action,...source};
     }
     const proof=await missing(db,req);
     requireValid(!lost);

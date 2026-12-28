@@ -136,11 +136,22 @@ it('binds every new referenced table, ordered columns and actions and rejects un
   const fk={name:'fk_catalog',columns:['store','sku'],table:'catalog',references:['store','sku'],
     onDelete:'CASCADE' as const,onUpdate:'NO ACTION' as const};
   const d={...definition,foreignKeys:[fk]};
-  const visitor={...create,definition:d,parents:[{table:'catalog',identity:expected,definition}],
+  const visitor={...create,definition:d,parents:[{kind:'created' as const,table:'catalog',identity:expected,definition}],
     sql:sql.slice(0,-1)+', CONSTRAINT "fk_catalog" FOREIGN KEY ("store", "sku") REFERENCES "catalog" ("store", "sku") ON DELETE CASCADE ON UPDATE NO ACTION)'};
   expect(createRequest('sqlite',visitor,false)).toEqual(visitor);
   expect(createStatements('postgresql',{...target,schema:'store'},d).sql).toContain('REFERENCES "store"."catalog" ("store", "sku")');
   const parent=visitor.parents[0];
+  const {kind:_,...legacyParent}=parent;
+  const reference={...target,action:'reference' as const};
+  expect(createRequest('sqlite',reference,false)).toEqual(reference);
+  expect(()=>createRequest('sqlite',reference,true)).toThrow();
+  expect(()=>createRequest('sqlite',{...reference,definition} as never,false)).toThrow();
+  const existing={...legacyParent,kind:'existing' as const,revision:'c'.repeat(64)};
+  expect(createRequest('sqlite',{...visitor,parents:[existing]},false)).toEqual({...visitor,parents:[existing]});
+  for(const p of [legacyParent,{...parent,revision:existing.revision},{...parent,kind:'existing'},
+    {...existing,revision:'f'},{...existing,kind:'source'},{...existing,keepRows:true}]) {
+    expect(()=>createRequest('sqlite',{...visitor,parents:[p]} as never,false)).toThrow();
+  }
   const {foreignKeys,...old}=d;
   const {parents,...oldRequest}=create;
   expect(()=>createRequest('sqlite',oldRequest as never,false)).toThrow();

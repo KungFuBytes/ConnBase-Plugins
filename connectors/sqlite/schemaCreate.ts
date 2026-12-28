@@ -228,6 +228,13 @@ function source(db: Database, req: Scope, storage: string) {
 export function createSqlite(req: CreateRequest, storage: string, generation: string, current: () => Database,
   write: (sql: string) => void): CreateResult {
   if (req.action === 'source') return source(current(), req, storage);
+  // Keep the stable table identity for cross-session comparisons. A raw write
+  // can reuse the exact DDL and root page, so bind the revision to this session.
+  const referenceRevision = (revision: string) => schemaDigest('sqlite-reference', generation, revision);
+  if (req.action === 'reference') {
+    const actual = source(current(),req,storage);
+    return { ...actual, kind:'reference', revision:referenceRevision(actual.revision) };
+  }
   const { sql, indexSql } = createStatements('sqlite', req, req.definition);
   const occupied = (name: string) => exists(current(), 'SELECT 1 FROM main.sqlite_schema WHERE name=? COLLATE NOCASE', name);
   if (occupied(req.table)) {
@@ -244,15 +251,17 @@ export function createSqlite(req: CreateRequest, storage: string, generation: st
   }
   // createRequest has already checked the distinct parent list and each
   // referenced key against its proof. Verify that proof on the live database.
-  // Bind only creation receipts to the adapter's write generation. Source
-  // identity stays comparable across sessions, and sibling probes stay valid.
+  // New-table proofs use a separate receipt and still require an empty parent.
   const receipt = (identity: string) => schemaDigest('sqlite-created', generation, identity);
   for (const parent of req.parents) {
     const actual = source(current(), {database:req.database,table:parent.table}, storage);
-    if (receipt(actual.identity) !== parent.identity || !isDeepStrictEqual(actual.definition,parent.definition)) {
+    const matches = parent.kind === 'existing'
+      ? actual.identity === parent.identity && referenceRevision(actual.revision) === parent.revision
+      : receipt(actual.identity) === parent.identity;
+    if (!matches || !isDeepStrictEqual(actual.definition,parent.definition)) {
       throw Error('SQLite 外键父表已变化，请重新预览。');
     }
-    if (exists(current(), 'SELECT 1 FROM main.' + quoteIdent(parent.table,'sqlite') + ' LIMIT 1')) {
+    if (parent.kind === 'created' && exists(current(), 'SELECT 1 FROM main.' + quoteIdent(parent.table,'sqlite') + ' LIMIT 1')) {
       throw Error('SQLite 外键父表已非空，请核对后重新预览。');
     }
   }

@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PostgresAdapter } from '../../drivers/postgresql/adapter';
-import type { CreateDefinition, SqlSchemaCreate } from '../../drivers/schemaCreate';
+import type { CreateDefinition, CreateRequest, SqlSchemaCreate } from '../../drivers/schemaCreate';
 import type { SqlSchemaSession } from '../../drivers/schemaSession';
 import type { ConnectionConfig } from '../../sdk/driver';
 
@@ -44,7 +44,7 @@ function fixture(readOnly = false) {
     columns: definition.columns, defaults: new Map<string,string>(),
     foreignKeys: [] as CreateDefinition['foreignKeys'], canReference: true, invalidForeign: false,
     specialParentKey: false, missingParts: false,
-    parentOid: 31, changedParent: false, populatedParent: false,
+    parentOid: 31, changedParent: false, populatedParent: false, incoming: false, parentVersion: 1,
     ordinary: [] as CreateDefinition['indexes'], backed: [] as string[],
     taken: '', indexTrigger: false, indexError: '', reverseColumns: false, notedIndex: false, unique: false,
     cancelAfterIndex: false, extensionIndex: false, nullsNotDistinct: false, deferrable: false,
@@ -94,7 +94,7 @@ function fixture(readOnly = false) {
       attname: c.name, type: state.wrongType && c.name === 'amount' ? 'text' : c.type,
       pk: !state.noKey && definition.primaryKey.includes(c.name),
       def: parent && state.changedParent && c.name === 'amount' ? '1.00' : state.defaults.get(c.name) ?? null,
-      attnotnull: !c.nullable, comment: null,
+      attnotnull: !c.nullable, comment: null, attoptions: parent ? ['pg_attver=' + state.parentVersion] : null,
     })) };
     if (text.includes('FROM pg_index i JOIN')) return { rows: [
       ...state.ordinary.map(({name, columns, unique}) => ({
@@ -105,10 +105,13 @@ function fixture(readOnly = false) {
       ...(state.noKey ? [] : [{ relname: table + '_pkey', indisprimary: true, indisunique: true, names: ['sku','tenant'] }]),
       ...(state.extraIndex ? [{ relname: 'extra', indisprimary: false, indisunique: false, names: ['amount'] }] : []),
     ] };
-    if (text.includes('FROM pg_constraint con')) return { rows: state.missingParts ? [] : foreign.flatMap(f => f.columns.map((column,i) => ({
-      conname: f.name, contype: 'f', conrelid: oid, column_name: column, ref_col: f.references[i],
-      ref_table: f.table, ref_schema: scope.schema,
-    }))) };
+    if (text.includes('FROM pg_constraint con')) return { rows: state.missingParts ? [] : [
+      ...foreign.flatMap(f => f.columns.map((column,i) => ({
+        conname: f.name, contype: 'f', conrelid: oid, column_name: column, ref_col: f.references[i],
+        ref_table: f.table, ref_schema: scope.schema,
+      }))),
+      ...(parent && state.incoming ? [{conname:'sibling_fk',contype:'f',conrelid:40,confrelid:oid}] : []),
+    ] };
     if (text.includes('FROM pg_catalog.pg_constraint fk')) {
       const codes = { 'NO ACTION': 'a', RESTRICT: 'r', CASCADE: 'c', 'SET NULL': 'n', 'SET DEFAULT': 'd' };
       const badKey = state.specialParentKey && text.includes('opcdefault') && text.includes('idx.indclass');
@@ -122,18 +125,72 @@ function fixture(readOnly = false) {
   const run = db.capabilities['sql.schema-create'] as SqlSchemaCreate;
   const { signal } = controller;
   const source = () => run({ ...scope, action: 'source' }, signal);
+  const reference = async (table = 'catalog') => {
+    const ref = await run({ ...scope, table, action: 'reference' }, signal);
+    if (ref.kind !== 'reference') throw Error('Missing reference');
+    return { ...ref, kind: 'existing' as const, table };
+  };
   const plan = async (input: CreateDefinition = definition) => {
     const probe = await run({ ...scope, action: 'probe', definition: input }, signal);
     if (probe.kind !== 'missing') throw Error('Missing namespace proof');
     return { ...scope, action: 'create' as const, sql: probe.sql, indexSql: probe.indexSql,
       expected: probe.identity, definition: input, parents: [] };
   };
-  return { db, state, seen, connected, closed, run, signal, controller, source, plan };
+  return { db, state, seen, connected, closed, run, signal, controller, source, reference, plan };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('PostgreSQL missing-table creation', () => {
+  it('inspects an existing parent read-only and requires REFERENCES independently of source inspection', async () => {
+    const f = fixture();
+    f.state.populatedParent = true;
+    const parent = await f.reference();
+    const before = await f.run({ ...scope, table:'catalog', action:'source' }, f.signal);
+    expect(parent).toMatchObject({definition,identity:before.identity,revision:expect.stringMatching(/^[a-f0-9]{64}$/)});
+    expect(f.seen).toContain('LOCK TABLE ONLY "audit"."catalog" IN ACCESS SHARE MODE');
+    f.state.incoming = true;
+    expect(await f.reference()).toEqual(parent);
+    expect(await f.run({ ...scope, table:'catalog', action:'source' }, f.signal)).not.toEqual(before);
+    f.state.canReference = false;
+    await expect(f.reference()).rejects.toThrow(/PostgreSQL/);
+    expect(await f.source()).toMatchObject({kind:'source'});
+    expect(f.seen.some(sql => /^(CREATE |SELECT 1 FROM ONLY |BEGIN$)/.test(sql))).toBe(false);
+  });
+
+  it('locks a populated existing parent and permits another incoming child before creating this one', async () => {
+    const f = fixture();
+    f.state.populatedParent = true;
+    const parent = await f.reference(), plan = await f.plan(child);
+    f.state.incoming = true;
+    f.state.foreignKeys = child.foreignKeys;
+    const {kind:_,revision:__,...legacy} = parent;
+    for (const invalid of [legacy,{...parent,revision:undefined},{...parent,kind:'created'}]) {
+      await expect(f.run({...plan,parents:[invalid]} as unknown as CreateRequest,f.signal)).rejects.toThrow();
+    }
+    expect(f.seen.some(sql=>sql.startsWith('CREATE '))).toBe(false);
+    expect(await f.run({...plan,parents:[parent]},f.signal)).toMatchObject({kind:'created',rows:0});
+    const transaction = f.seen.slice(f.seen.lastIndexOf('BEGIN'));
+    expect(transaction.slice(0,transaction.indexOf(plan.sql))).toContain('LOCK TABLE ONLY "audit"."catalog" IN ACCESS EXCLUSIVE MODE');
+    expect(transaction).not.toContain('SELECT 1 FROM ONLY "audit"."catalog" LIMIT 1');
+    expect(transaction.at(-1)).toBe('COMMIT');
+  });
+
+  it.each(['identity','revision','definition','references'] as const)(
+    'rechecks the existing parent under lock before the first CREATE (%s)', async fault => {
+      const f = fixture();
+      const parent = await f.reference(), plan = await f.plan(child);
+      f.state.foreignKeys = child.foreignKeys;
+      if (fault === 'identity') parent.identity = '0'.repeat(64);
+      if (fault === 'revision') f.state.parentVersion++;
+      if (fault === 'definition') parent.definition.columns[2].nullable = false;
+      if (fault === 'references') f.state.canReference = false;
+      await expect(f.run({...plan,parents:[parent]},f.signal)).rejects.toThrow();
+      expect(f.seen).toContain('LOCK TABLE ONLY "audit"."catalog" IN ACCESS EXCLUSIVE MODE');
+      expect(f.seen.some(sql=>sql.startsWith('CREATE '))).toBe(false);
+      expect(f.seen.at(-1)).toBe('ROLLBACK');
+    });
+
   it('reads named outgoing constraints in name order without reordering the column pairs', async () => {
     const f = fixture(true);
     const self = { ...child.foreignKeys[0], name:'parent_sku', table:scope.table, onDelete:'NO ACTION' as const };
@@ -151,7 +208,7 @@ describe('PostgreSQL missing-table creation', () => {
     const parent = await f.run({ ...scope, table:'catalog', action:'source' },f.signal);
     if (parent.kind !== 'source') throw Error('Missing parent');
     f.state.foreignKeys = child.foreignKeys;
-    const approval = { ...plan, parents:[{ table:'catalog', identity:parent.identity, definition:parent.definition }] };
+    const approval = { ...plan, parents:[{ kind:'created' as const, table:'catalog', identity:parent.identity, definition:parent.definition }] };
     expect(await f.run(approval, f.signal)).toMatchObject({kind:'created',definition:child,rows:0});
     const transaction = f.seen.slice(f.seen.lastIndexOf('BEGIN'));
     const lock = 'LOCK TABLE ONLY "audit"."catalog" IN ACCESS EXCLUSIVE MODE';
@@ -170,7 +227,7 @@ describe('PostgreSQL missing-table creation', () => {
       if (fault === 'definition') f.state.changedParent = true;
       if (fault === 'references') f.state.canReference = false;
       if (fault === 'rows') f.state.populatedParent = true;
-      await expect(f.run({ ...plan, parents:[{table:'catalog',identity:parent.identity,definition}] },f.signal)).rejects.toThrow();
+      await expect(f.run({ ...plan, parents:[{kind:'created',table:'catalog',identity:parent.identity,definition}] },f.signal)).rejects.toThrow();
       expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
       expect(f.seen.at(-1)).toBe('ROLLBACK');
     });
@@ -208,12 +265,10 @@ describe('PostgreSQL missing-table creation', () => {
     ];
     f.state.foreignKeys = foreignKeys;
     const plan = await f.plan({...child,foreignKeys});
-    const parents = [];
-    for (const table of ['inventory','catalog']) {
-      const result = await f.run({ ...scope, table, action:'source' },f.signal);
-      if (result.kind !== 'source') throw Error('Missing parent');
-      parents.push({table,identity:result.identity,definition:result.definition});
-    }
+    const result = await f.run({ ...scope, table:'inventory', action:'source' },f.signal);
+    if (result.kind !== 'source') throw Error('Missing parent');
+    const parents = [{kind:'created' as const,table:'inventory',identity:result.identity,definition:result.definition},
+      await f.reference()];
     for (const invalid of [[], [parents[0]], [...parents,parents[0]], [...parents].reverse()]) {
       await expect(f.run({...plan,parents:invalid},f.signal)).rejects.toThrow();
     }
@@ -293,6 +348,7 @@ describe('PostgreSQL missing-table creation', () => {
     f.state.noKey = true;
     expect(await f.source()).toMatchObject({ definition: { ...definition, primaryKey: [] } });
     await expect(f.plan()).rejects.toThrow(/只读/);
+    await expect(f.reference()).rejects.toThrow(/只读/);
     await expect(f.run({ ...scope, action: 'create', definition, expected: '0'.repeat(64), sql: '', indexSql: [], parents: [] },
       f.signal)).rejects.toThrow(/只读/);
     expect(f.seen).toContain('LOCK TABLE ONLY "audit"."items" IN ACCESS SHARE MODE');

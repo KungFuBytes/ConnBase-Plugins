@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.sqlite",
-  "version": "2.0.15",
+  "version": "2.0.16",
   "name": "SQLite",
   "description": "打开本机 SQLite 数据库文件。",
   "author": "ConnBase",
