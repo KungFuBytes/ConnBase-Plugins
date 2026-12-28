@@ -9,14 +9,14 @@ const req = { database: 'sandbox', table: 'items', fields: ['id','v'], keys: ['i
 const signal = new AbortController().signal;
 const hidden = 'sensitive account and host';
 
-function setup(type: 'mysql' | 'oceanbase', state: 'granted' | 'missing' | 'error' | 'trigger' | 'invisible') {
+function setup(type: 'mysql' | 'oceanbase', state: 'granted' | 'missing' | 'error' | 'trigger' | 'invisible' | 'partial' | 'unknown') {
   const db = new MysqlAdapter({ type } as ConnectionConfig, '127.0.0.1', 0);
   Object.assign(db, { pool: {}, controlOptions: { stream: () => { throw Error('Unexpected network operation'); } } });
   const execute = vi.fn(async (sql: string, _args: unknown[]) => {
     if (sql.includes('information_schema.TABLES')) return [[{ ENGINE: 'InnoDB', TABLE_TYPE: 'BASE TABLE' }]];
     if (sql.includes('ENABLED_ROLES')) {
       if (state === 'error') throw Error(hidden);
-      return [state === 'missing' ? [] : [{}]];
+      return [state === 'missing' ? [] : [{partial:state==='partial' ? 1 : state==='unknown' ? null : 0}]];
     }
     if (sql.includes('information_schema.TRIGGERS')) {
       if (state === 'invisible') throw Error(hidden);
@@ -42,7 +42,7 @@ function setup(type: 'mysql' | 'oceanbase', state: 'granted' | 'missing' | 'erro
 afterEach(() => vi.restoreAllMocks());
 
 describe.each(['append','merge'] as const)('MySQL %s trigger visibility', operation => {
-  it.each(['missing','error','invisible','trigger'] as const)('stops before reading the source if %s', async state => {
+  it.each(['missing','error','invisible','trigger','partial','unknown'] as const)('stops before reading the source if %s', async state => {
     const fixture = setup('mysql', state);
     const result = fixture[operation]();
     await expect(result).rejects.toThrow(state === 'trigger' ? /带触发器/ : /TRIGGER 权限/);
@@ -56,6 +56,7 @@ describe.each(['append','merge'] as const)('MySQL %s trigger visibility', operat
     const fixture = setup('mysql', 'granted');
     await fixture[operation]();
     const [, [rights, args], [triggers]] = fixture.connection.execute.mock.calls;
+    expect(rights).toContain('@@GLOBAL.partial_revokes');
     for (const view of ['USER_PRIVILEGES','SCHEMA_PRIVILEGES','TABLE_PRIVILEGES','ENABLED_ROLES']) {
       expect(rights).toContain('information_schema.' + view);
     }

@@ -428,7 +428,7 @@ export class MysqlAdapter implements SqlAdapter {
   }
 
   private async verifyNoTriggers(db: mysql.Connection, req: SqlAppendRequest) {
-    const unavailable = '无法核对目标表触发器，请确认当前账号或已启用角色具有 TRIGGER 权限。';
+    const unavailable = '无法核对目标表触发器。需确认 TRIGGER 权限，MySQL 还需能核实 partial_revokes 为关闭状态。';
     let triggers: RowDataPacket[];
     try {
       if (this.config.type === 'mysql' && !await this.canInspectTriggers(db, req)) throw Error(unavailable);
@@ -451,9 +451,10 @@ export class MysqlAdapter implements SqlAdapter {
       "rights_list AS (SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' " +
       "UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? " +
       "UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?) " +
-      'SELECT 1 FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
+      'SELECT @@GLOBAL.partial_revokes AS partial FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
       [req.database, req.database, req.table]);
-    return rights.length > 0;
+    // A positive global grant alone does not prove visibility under partial revokes.
+    return rights.length===1 && String(rights[0].partial)==='0';
   }
 
   private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {

@@ -1,7 +1,7 @@
 {
   "name": "@connbase/connector-oceanbase",
   "private": true,
-  "version": "2.0.12",
+  "version": "2.0.13",
   "dependencies": {
     "@connbase/driver-mysql": "workspace:*"
   }
