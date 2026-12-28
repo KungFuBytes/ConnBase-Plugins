@@ -1,0 +1,7 @@
+{
+  "action": "pretty",
+  "reverse": "compact",
+  "primary": "格式化",
+  "secondary": "压缩",
+  "placeholder": "输入 JSON 文本"
+}

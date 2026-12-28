@@ -1,0 +1,7 @@
+{
+  "action": "encode",
+  "reverse": "decode",
+  "primary": "编码",
+  "secondary": "解码",
+  "placeholder": "输入 UTF-8 文本或 Base64 字符串"
+}

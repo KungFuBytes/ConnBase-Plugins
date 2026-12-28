@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.sqlite",
+  "version": "2.0.2",
+  "name": "SQLite",
+  "description": "打开本机 SQLite 数据库文件。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "sqlite",
+      "defaultPort": 0,
+      "profile": {
+        "kind": "sql",
+        "transport": "file",
+        "accentColor": "#34D399",
+        "capabilities": []
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}

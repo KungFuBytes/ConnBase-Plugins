@@ -1,0 +1,27 @@
+{
+  "name": "connbase-plugins",
+  "private": true,
+  "description": "Free and open-source ConnBase connectors and tools",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "setup:sdk": "node scripts/setup-sdk.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test connectors/build.test.mjs tests/*.test.mjs && vitest run connectors --exclude connectors/build.test.mjs",
+    "test:connectors": "node --test connectors/build.test.mjs",
+    "build:plugins": "node scripts/build.mjs",
+    "changes": "node scripts/changes.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "esbuild": "0.25.12",
+    "js-yaml": "4.3.3",
+    "semver": "7.8.6",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7"
+  }
+}

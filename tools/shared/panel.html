@@ -1,0 +1,82 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+body.cbui-panel { min-height:100vh }
+header small, section button:first-of-type, footer button:first-of-type { margin-left:auto }
+small, footer, p { color:var(--cb-secondary) }
+p { margin:0 }
+textarea.cbui-input { flex:1; min-height:calc(3 * var(--cb-space-8)) }
+[role=alert] { color:var(--cb-danger) }
+</style>
+</head><body class="cbui-panel cbui-stack">
+<header class="cbui-row"><h1 class="cbui-title">{{name}}</h1><small>本机处理</small></header>
+<p>{{description}}</p>
+<section class="cbui-row">
+  <label class="cbui-label" for="source">输入文本</label>
+  <button class="cbui-button" data-variant="ghost" id="clear">清空</button>
+</section>
+<textarea class="cbui-input cbui-code" id="source" spellcheck="false" placeholder="{{placeholder}}"></textarea>
+<footer class="cbui-row">
+  <span role="status"></span>
+  <button class="cbui-button" data-variant="primary" data-command="{{action}}">{{primary}}</button>
+  <button class="cbui-button" data-variant="secondary" data-command="{{reverse}}">{{secondary}}</button>
+</footer>
+<section class="cbui-row">
+  <label class="cbui-label" for="output">转换结果</label>
+  <button class="cbui-button" data-variant="ghost" id="reuse">用作输入</button>
+  <button class="cbui-button" data-variant="secondary" id="copy">复制</button>
+</section>
+<textarea class="cbui-input cbui-code" id="output" readonly spellcheck="false" placeholder="结果显示在这里"></textarea>
+<script>
+const source = document.querySelector('#source')
+const output = document.querySelector('#output')
+const copy = document.querySelector('#copy')
+const reuse = document.querySelector('#reuse')
+const clear = document.querySelector('#clear')
+const statusLine = document.querySelector('span')
+const actions = document.querySelectorAll('[data-command]')
+let seq = 0
+let request
+function refresh(note = '', error = false) {
+  const bytes = new TextEncoder().encode(source.value).length
+  statusLine.setAttribute('role', error ? 'alert' : 'status')
+  statusLine.textContent = note || bytes.toLocaleString() + ' 字节'
+  actions.forEach(action => { action.disabled = !source.value || !!request })
+  clear.disabled = !source.value || !!request
+  copy.disabled = reuse.disabled = !output.value || !!request
+  source.readOnly = !!request
+}
+source.oninput = () => { output.value = ''; refresh() }
+function edit(value) {
+  source.value = value
+  source.oninput()
+  source.focus()
+}
+clear.onclick = () => edit('')
+reuse.onclick = () => edit(output.value)
+copy.onclick = () => {
+  output.select()
+  let ok = false
+  try { ok = document.execCommand('copy') } catch {}
+  refresh(ok ? '已复制' : '已选中结果，请按 Ctrl+C 或 ⌘C 复制')
+}
+actions.forEach(action => {
+  action.onclick = () => {
+    const text = '!' + action.dataset.command + '\n' + source.value
+    output.value = ''
+    if (new TextEncoder().encode(text).length > 65536) return refresh('超过 64 KiB，请分段处理。', true)
+    request = String(++seq)
+    refresh('正在转换…')
+    parent.postMessage({type:'connbase.run', id:request, text}, '*')
+  }
+})
+addEventListener('message', event => {
+  const reply = event.data
+  if (event.source !== parent || !request || reply?.type !== 'connbase.result' || reply.id !== request) return
+  request = undefined
+  if (reply.result?.type === 'text') {
+    output.value = reply.result.text
+    refresh('转换完成')
+  } else refresh(reply.error || reply.result?.value?.error || '转换失败，请检查输入。', true)
+})
+refresh()
+</script></body></html>

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.dameng",
+  "version": "2.0.1",
+  "name": "达梦 DM",
+  "description": "连接达梦 DM8 数据库。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "dameng",
+      "defaultPort": 5236,
+      "profile": {
+        "kind": "sql",
+        "transport": "tcp",
+        "accentColor": "#F59E0B",
+        "capabilities": [],
+        "defaults": {
+          "username": "SYSDBA"
+        }
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}

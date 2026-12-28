@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.kingbase",
+  "version": "2.0.2",
+  "name": "人大金仓",
+  "description": "连接人大金仓 KingbaseES 数据库。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "kingbase",
+      "defaultPort": 54321,
+      "profile": {
+        "kind": "sql",
+        "transport": "tcp",
+        "accentColor": "#E11D48",
+        "capabilities": [],
+        "defaults": {
+          "username": "system",
+          "database": "test"
+        }
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}

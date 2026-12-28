@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.clickhouse",
+  "version": "2.0.2",
+  "name": "ClickHouse",
+  "description": "连接 ClickHouse 列式数据库。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "clickhouse",
+      "defaultPort": 8123,
+      "profile": {
+        "kind": "sql",
+        "transport": "tcp",
+        "accentColor": "#FACC15",
+        "capabilities": [],
+        "defaults": {
+          "username": "default",
+          "database": "default"
+        }
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}
