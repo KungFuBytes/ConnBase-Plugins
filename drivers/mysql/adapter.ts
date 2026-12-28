@@ -23,6 +23,7 @@ import {
   type TableStructure,
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
+import { ManualSessions } from '../manualTransaction';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -36,7 +37,8 @@ const SYSTEM_MYSQL_DBS = new Set([
 ]);
 
 export class MysqlAdapter implements SqlAdapter {
-  readonly capabilities: Readonly<Record<string, unknown>> = { 'sql.safe-mutations': true, 'sql.cancel-query': true };
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  private readonly manual = new ManualSessions();
   readonly kind = 'sql' as const;
   private pool: Pool | null = null;
   private controlOptions?: mysql.ConnectionOptions;
@@ -49,6 +51,10 @@ export class MysqlAdapter implements SqlAdapter {
     private readonly effectivePort: number
   ) {
     this.readOnly = Boolean(config.readOnly);
+    this.capabilities = {
+      'sql.safe-mutations': true, 'sql.cancel-query': true,
+      ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
+    };
   }
 
   async connect(signal?: AbortSignal): Promise<void> {
@@ -88,6 +94,7 @@ export class MysqlAdapter implements SqlAdapter {
     try {
       const conn = await this.pool.getConnection();
       conn.release();
+      this.manual.enable();
     } catch(error) {
       if(error instanceof Error) Object.assign(error,{tcpConnected,receivedGreeting});
       throw error;
@@ -98,6 +105,7 @@ export class MysqlAdapter implements SqlAdapter {
   }
 
   async disconnect(): Promise<void> {
+    await this.manual.disconnect();
     if (this.pool) {
       for(const task of this.running) task.abort();
       await this.pool.end();
@@ -279,6 +287,54 @@ export class MysqlAdapter implements SqlAdapter {
     const control=await mysql.createConnection(this.controlOptions);
     try {await control.query({sql:'KILL QUERY '+threadId,timeout:3000});}
     finally {control.destroy();}
+  }
+
+  private async startTransaction(database = this.config.database || '') {
+    if (this.readOnly || !this.controlOptions) throw Error('请使用已连接的可写会话。');
+    const options = this.controlOptions;
+    return this.manual.open('mysql', database, async lost => {
+      // A fresh connection cannot inherit a temporary table shadowing the target.
+      const db = await mysql.createConnection({
+        ...options, database, multipleStatements: false,
+        connectTimeout: this.config.connectionTimeoutMs || 15000,
+      });
+      db.on('error', lost);
+      db.on('end', lost);
+      return {
+        begin: async () => { await db.query({ sql: 'START TRANSACTION', timeout: 10000 }); },
+        async execute(sql, statement, check) {
+          if (statement.command !== 'SELECT') {
+            const table = statement.table!;
+            // Pin the target with a transaction-scoped metadata lock before
+            // inspecting its engine. A concurrent ALTER cannot race this write.
+            await db.query('SELECT 1 FROM ' + qualifyTable(table, 'mysql', database) + ' LIMIT 0');
+            check();
+            const [tables] = await db.execute<RowDataPacket[]>(
+              'SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+              [database, table],
+            );
+            check();
+            if (tables.length !== 1 || tables[0].ENGINE !== 'InnoDB' || tables[0].TABLE_TYPE !== 'BASE TABLE') {
+              throw Error('手动事务只允许写入已核实的 InnoDB 基表。');
+            }
+          }
+          const [result, fields] = await db.query({ sql, rowsAsArray: true });
+          if (!Array.isArray(result)) {
+            const header = result as ResultSetHeader;
+            if (!(header.serverStatus & 1)) throw Error('服务端事务已结束，请核对数据库。');
+            return { names: [], rows: [], affectedRows: header.affectedRows };
+          }
+          if (!Array.isArray(fields) || fields.some(f => !f || Array.isArray(f))) throw Error('无法确认事务结果。');
+          return { names: fields.map(f => f.name), rows: result as unknown[][] };
+        },
+        finish: async commit => { await db.query({ sql: commit ? 'COMMIT' : 'ROLLBACK', timeout: 10000 }); },
+        cancel: () => this.interrupt(db.threadId),
+        destroy: () => {
+          db.destroy();
+          (db as mysql.Connection & { connection?: { stream?: net.Socket } }).connection?.stream?.destroy();
+        },
+      };
+    });
   }
 
   async executeQuery(sql: string, database?: string, signal?:AbortSignal): Promise<QueryExecutionResponse> {

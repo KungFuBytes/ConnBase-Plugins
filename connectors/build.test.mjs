@@ -25,6 +25,20 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       type: entry.name, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
     }, '127.0.0.1', runtime.defaultPort, false);
     assert.equal(db.kind, runtime.profile.kind);
+    for (const flag of ['sql.safe-mutations', 'sql.cancel-query']) {
+      assert.equal(runtime.profile.capabilities.includes(flag), db.capabilities?.[flag] === true);
+    }
+    assert.equal(runtime.profile.capabilities.includes('sql.manual-transaction'),
+      typeof db.capabilities?.['sql.manual-transaction'] === 'function');
+    if (runtime.profile.capabilities.includes('sql.manual-transaction')) {
+      assert.equal(typeof db.capabilities['sql.manual-transaction'], 'function');
+      assert.equal(db.capabilities['sql.safe-mutations'], true);
+      assert.equal(db.capabilities['sql.cancel-query'], true);
+      const read = mod.exports.createAdapter({
+        type: entry.name, readOnly: true, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
+      }, '127.0.0.1', runtime.defaultPort, false);
+      assert.equal(read.capabilities['sql.manual-transaction'], undefined);
+    }
     if (runtime.profile.capabilities.includes('ssh.tunnel')) assert.equal(typeof mod.exports.createSshTunnel, 'function');
     if (runtime.profile.capabilities.includes('mysql.binlog.read')) {
       for (const method of ['probe', 'list', 'read', 'scan'])

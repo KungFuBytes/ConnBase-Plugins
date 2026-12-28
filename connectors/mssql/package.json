@@ -1,7 +1,7 @@
 {
   "name": "@connbase/connector-mssql",
   "private": true,
-  "version": "2.0.3",
+  "version": "2.0.4",
   "dependencies": {
     "mssql": "^12.8.9",
     "supports-color": "7.2.0"

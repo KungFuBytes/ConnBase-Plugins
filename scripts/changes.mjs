@@ -71,6 +71,9 @@ function snapshot(ref) {
 const relevant = file => !/\.(md|mdx)$/i.test(file) && !/\.(test|spec)\.[a-z]+$/.test(file) && !file.includes('/tests/');
 
 function affected(plugin, path) {
+  if (path === 'drivers/manualSql.ts' || path === 'drivers/manualTransaction.ts') {
+    return plugin.drivers.some(prefix => prefix === 'drivers/mysql/' || prefix === 'drivers/postgresql/');
+  }
   if (path === 'drivers/sqlGrid.ts') return plugin.kind === 'connector' &&
     ['mysql', 'oceanbase', 'postgresql', 'kingbase', 'opengauss', 'sqlite', 'mssql'].includes(plugin.name);
   if (path.startsWith(plugin.folder + '/')) return true;

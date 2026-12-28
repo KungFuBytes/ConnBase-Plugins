@@ -23,10 +23,12 @@ import {
   type TableStructure,
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
-import { Pool, type PoolConfig } from 'pg';
+import { ManualSessions } from '../manualTransaction';
+import { Client, Pool, type PoolConfig } from 'pg';
 
 export class PostgresAdapter implements SqlAdapter {
-  readonly capabilities = { 'sql.safe-mutations': true, 'sql.cancel-query': true };
+  readonly capabilities: Readonly<Record<string, unknown>>;
+  private readonly manual = new ManualSessions();
   private readonly running = new Set<AbortController>();
   readonly kind = 'sql' as const;
   private readonly pools = new Map<string, Pool>();
@@ -40,9 +42,13 @@ export class PostgresAdapter implements SqlAdapter {
   ) {
     this.defaultDb = config.database || 'postgres';
     this.readOnly = Boolean(config.readOnly);
+    this.capabilities = {
+      'sql.safe-mutations': true, 'sql.cancel-query': true,
+      ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
+    };
   }
 
-  private createPoolForDb(database: string, control = false): Pool {
+  private connectionOptions(database: string, control = false): PoolConfig {
     const sslOpts = buildTlsOptions(this.config.ssl);
     const poolCfg: PoolConfig = {
       host: this.effectiveHost,
@@ -55,7 +61,11 @@ export class PostgresAdapter implements SqlAdapter {
       ...(control ? {query_timeout: 3000, statement_timeout: 3000} : {}),
       ...(sslOpts ? { ssl: sslOpts } : {}),
     };
-    return new Pool(poolCfg);
+    return poolCfg;
+  }
+
+  private createPoolForDb(database: string, control = false): Pool {
+    return new Pool(this.connectionOptions(database, control));
   }
 
   private getPool(database?: string): Pool {
@@ -72,9 +82,11 @@ export class PostgresAdapter implements SqlAdapter {
     const pool = this.getPool(this.defaultDb);
     const client = await pool.connect();
     client.release();
+    this.manual.enable();
   }
 
   async disconnect(): Promise<void> {
+    await this.manual.disconnect();
     for (const task of this.running) task.abort();
     const closing = Array.from(this.pools.values()).map((p) => p.end().catch(() => {}));
     await Promise.all(closing);
@@ -307,6 +319,39 @@ export class PostgresAdapter implements SqlAdapter {
       const result = await control.query('SELECT pg_cancel_backend($1) AS stopped', [pid]);
       if (!result.rows[0]?.stopped) throw Error('服务端未确认取消。');
     } finally { await control.end(); }
+  }
+
+  private async startTransaction(database = this.defaultDb) {
+    if (this.readOnly) throw Error('请使用可写连接。');
+    return this.manual.open('postgresql', database, async lost => {
+      const client = new Client(this.connectionOptions(database));
+      // Install handlers before connecting. An idle backend can disappear between calls.
+      client.on('error', lost);
+      client.on('end', lost);
+      const destroy = () => { void client.end().catch(() => {}); };
+      try { await client.connect(); } catch (error) { destroy(); throw error; }
+      return {
+        begin: async () => {
+          const result = await client.query('BEGIN');
+          if (result.command !== 'BEGIN') throw Error('服务端未确认开启事务。');
+        },
+        async execute(sql, statement) {
+          const result = await client.query({ text: sql, rowMode: 'array' });
+          if (result.command !== statement.command) throw Error('服务端语句类型与预期不符。');
+          return {
+            names: result.fields.map(f => f.name), rows: result.rows,
+            affectedRows: statement.command === 'SELECT' ? undefined : result.rowCount ?? 0,
+          };
+        },
+        finish: async commit => {
+          const expected = commit ? 'COMMIT' : 'ROLLBACK';
+          const result = await client.query(expected);
+          if (result.command !== expected) throw Error('服务端返回了不同的事务结束状态。');
+        },
+        cancel: () => this.cancelBackend((client as Client & {processID: number}).processID, database),
+        destroy,
+      };
+    });
   }
 
   async executeQuery(sql: string, database?: string, signal?: AbortSignal): Promise<QueryExecutionResponse> {

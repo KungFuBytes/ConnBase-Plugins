@@ -5,7 +5,10 @@ import { createBinlogReader } from './binlog';
 
 /** Only this connector advertises binary logs, even when another driver speaks the same protocol. */
 class MysqlConnector extends MysqlAdapter {
-  readonly capabilities = { 'sql.safe-mutations': true, 'sql.cancel-query': true, [BINLOG_READER]: createBinlogReader(this) };
+  constructor(...args: ConstructorParameters<typeof MysqlAdapter>) {
+    super(...args);
+    Object.assign(this.capabilities, { [BINLOG_READER]: createBinlogReader(this) });
+  }
 
   async showBinaryLogs(): Promise<RowDataPacket[]> {
     const [rows] = await this.ensurePool().query<RowDataPacket[]>({
