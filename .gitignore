@@ -1,0 +1,17 @@
+node_modules/
+/sdk/
+/dist/
+/coverage/
+*.cbp
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+*.tmp
+.env
+.env.*
+.npmrc
+.idea/
+.vscode/
+.DS_Store
