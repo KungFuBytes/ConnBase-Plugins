@@ -23,6 +23,7 @@ jobs:
       - run: node scripts/setup-sdk.mjs
       - run: pnpm typecheck
       - run: pnpm test
+      - run: node scripts/build-notices.mjs
       - run: node scripts/changes.mjs origin/main HEAD
       - run: node scripts/build.mjs --only json
       - run: node scripts/build.mjs --only binlog

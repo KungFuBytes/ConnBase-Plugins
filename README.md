@@ -50,5 +50,5 @@ node sdk/cli.cjs check dist/binlog.cbp
 
 1. 从测试通过并已合并的 main 取出发布提交。运行 pnpm changes 上次发布提交 HEAD 确定发布范围。首次可用 pnpm changes --all。正常情况下只发布有变化的插件。
 2. 在受信任的机器中将 CONNBASE_SIGNING_KEY 指向仓库外与客户端匹配的驱动私钥。运行 pnpm build:plugins 和 node scripts/prepare-release.mjs。临时移除该环境变量后，用隔离的客户端配置验收。不得在外部贡献的 PR 中访问密钥。
-3. 对选中的每个插件打独立标签，例如 drivers.mysql-v2.1.2。先将同一标签推送到两端，再在该标签的发行页上传 dist/mysql.cbp 和 dist/mysql.cbp.sha256。禁止覆盖同版本。验证匿名下载和内容摘要，更新首页下载链接。
+3. 对选中的每个插件打独立标签，例如 drivers.mysql-v2.1.2。先将同一标签推送到两端，再在该标签的发行页上传 dist/mysql.cbp、dist/mysql.cbp.sha256 和 dist/THIRD-PARTY-NOTICES.txt。再分发时保留相应依赖的许可证。禁止覆盖同版本。验证匿名下载和内容摘要，更新首页下载链接。
 4. 需要调整客户端随附版本时，单独向客户端 dev 提交 dist/bundled-plugins.lock.json 中选定的变更及子模块版本。客户端只采纳已验证的版本，插件更新无需同时发布客户端。商城提交须单独审核。

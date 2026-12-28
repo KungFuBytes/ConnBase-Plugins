@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { localCatalog } from './changes.mjs';
+import './build-notices.mjs';
 
 const root = fileURLToPath(new URL('../',import.meta.url));
 const out = join(root, 'dist');
