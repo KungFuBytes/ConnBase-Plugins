@@ -73,10 +73,11 @@ const relevant = file => !/\.(md|mdx)$/i.test(file) && !/\.(test|spec)\.[a-z]+$/
 function affected(plugin, path) {
   if (path === 'drivers/tableStream.ts') return plugin.kind === 'connector' &&
     ['mysql','oceanbase','postgresql','kingbase','opengauss','sqlite'].includes(plugin.name);
+  if (path === 'drivers/manualSql.ts' && plugin.name === 'mssql') return true;
   if (path === 'drivers/manualSql.ts' || path === 'drivers/manualTransaction.ts') {
     return plugin.drivers.some(prefix => prefix === 'drivers/mysql/' || prefix === 'drivers/postgresql/');
   }
-  if (path === 'drivers/sqlGrid.ts') return plugin.kind === 'connector' &&
+  if (path === 'drivers/sqlGrid.ts' || path === 'drivers/boundSql.ts') return plugin.kind === 'connector' &&
     ['mysql', 'oceanbase', 'postgresql', 'kingbase', 'opengauss', 'sqlite', 'mssql'].includes(plugin.name);
   if (path.startsWith(plugin.folder + '/')) return true;
   if (path.startsWith('drivers/')) return plugin.drivers.some(prefix => path.startsWith(prefix));

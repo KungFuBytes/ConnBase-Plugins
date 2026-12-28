@@ -58,6 +58,39 @@ async function fixture() {
 }
 
 describe('manual transaction lifetimes', () => {
+  it('separates native parameters, masks deferred errors and rolls back invalid binding attempts', async () => {
+    const { db, lease } = await fixture();
+    const sql = 'UPDATE items SET label=? WHERE id=?';
+    const sensitive = "secret'); COMMIT; --";
+    const values = [sensitive, 4];
+    const result = await lease.executeBound(sql, values);
+    expect(db.execute).toHaveBeenCalledWith(sql, { command:'UPDATE', table:'items' }, expect.any(Function), values);
+    expect(JSON.stringify(result)).not.toContain(sensitive);
+    db.finish.mockRejectedValueOnce(Error(sensitive));
+    await expect(lease.finish(true)).rejects.toThrow(/隐藏/);
+    for (const invalid of [false, true]) {
+      const { db, lease } = await fixture();
+      db.execute.mockRejectedValueOnce(Error(sensitive));
+      const failed = await lease.executeBound(sql, invalid ? [sensitive] : values);
+      expect(failed.hasError).toBe(true);
+      expect(JSON.stringify(failed)).not.toContain(sensitive);
+      expect(db.execute).toHaveBeenCalledTimes(invalid ? 0 : 1);
+      expect(db.finish).toHaveBeenCalledWith(false);
+      expect(lease.active()).toBe(false);
+    }
+  });
+
+  it('cancels pending bound transactions even if the driver stalls', async () => {
+    const { db, lease } = await fixture();
+    db.execute.mockImplementationOnce(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const result = lease.executeBound('SELECT ?', [1], controller.signal);
+    controller.abort();
+    expect((await result).results[0].cancelled).toBe(true);
+    expect(db.cancel).toHaveBeenCalledOnce();
+    expect(lease.active()).toBe(false);
+  });
+
   it('executes on one lease, preserves duplicate column values and destroys it once after commit', async () => {
     const { db, lease } = await fixture();
     expect(lease.active()).toBe(true);

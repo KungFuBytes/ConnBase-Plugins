@@ -46,6 +46,21 @@ node sdk/cli.cjs check dist/binlog.cbp
 - 在 dev 上执行 pnpm changes origin/main HEAD 查看需发布的插件。共用驱动、面板和依赖变化也会检查受影响的版本。CI 在无签名密钥时验证连接器模块及工具构建。提交 PR 后由维护者同步同一提交的 dev-verify 并完成两端审核。
 - 官方插件现阶段全部免费开源。向商城提交时请填写 GitHub 或 Gitee 的公开仓库根地址，建议两者都提供。审核员应核对许可证、对应标签的源码及发布包。请勿提交隐私信息或密钥。
 
+### SQL 参数绑定
+
+MySQL、OceanBase、PostgreSQL、人大金仓、openGauss、SQLite 和 MSSQL 声明 `sql.bound-query`。客户端将命名参数编译为驱动占位符，再调用 `adapter.capabilities['sql.bound-query'](sql, values, database?, signal?)`。每处引用对应一个值，结果为 `Promise<QueryExecutionResponse>`。不要把值拼接到 SQL 中。参数校验失败会拒绝调用，服务端错误会隐藏可能带有数据的详情。
+
+| 连接器 | 占位符 | 执行方式 |
+|---|---|---|
+| MySQL、OceanBase | `?` | mysql2 的 `execute` |
+| PostgreSQL、人大金仓、openGauss | `$1`、`$2` 顺序递增 | pg 的 `query({text, values})` |
+| SQLite | `?` | sql.js 的 `prepare`，布尔值转为 1 或 0 |
+| MSSQL | `@cb1`、`@cb2` 顺序递增 | `Request.input`，仅支持简单单表查询和写入 |
+
+每次最多传入 1024 个文本、安全整数、有限小数、布尔值或 null。单个文本最多 16384 个 UTF-16 代码单元，禁止空字符和孤立代理项。SQL 与参数数组的 JSON 文本合计最多 4 MiB（UTF-8）。仅接受单条语句，不能通过参数指定表名或列名。支持手动事务的连接器还提供 `executeBound(sql, values, signal?)`，只允许简单单表语句，校验或执行失败时停止事务并尝试回滚。
+
+SQLite 在执行前和分批返回行时响应取消，无法打断正在运行的单次同步 `step()`。SQLite 的独立写入需要先结束 SQL 事务并清理临时对象、附加库。SQL 编辑器在存在临时对象或附加库时保留内存中的会话并提示文件尚未保存。
+
 ## 维护者发布
 
 1. 从测试通过并已合并的 main 取出发布提交。运行 pnpm changes 上次发布提交 HEAD 确定发布范围。首次可用 pnpm changes --all。正常情况下只发布有变化的插件。

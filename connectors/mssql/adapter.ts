@@ -22,12 +22,19 @@ import {
   type TableStructure,
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../../drivers/sqlGrid';
+import { boundError, validateBoundSql, type BoundValue } from '../../drivers/boundSql';
+import { manualStatement } from '../../drivers/manualSql';
 import sql from 'mssql';
 
 const SYSTEM_MSSQL_DBS = new Set(['master', 'tempdb', 'model', 'msdb']);
 
 export class MssqlAdapter implements SqlAdapter {
-  readonly capabilities = { 'sql.safe-mutations': true };
+  readonly capabilities = {
+    'sql.safe-mutations': true,
+    'sql.bound-query': (text: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
+      this.runQuery(text, database, { values, signal }),
+  };
+  private readonly running = new Set<AbortController>();
   readonly kind = 'sql' as const;
   private pool: sql.ConnectionPool | null = null;
   private readonly readOnly: boolean;
@@ -40,13 +47,13 @@ export class MssqlAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
   }
 
-  async connect(): Promise<void> {
+  private createPool(database?: string) {
     const cfg: sql.config = {
       server: this.effectiveHost || '127.0.0.1',
       port: this.effectivePort || 1433,
       user: this.config.username || 'sa',
       password: this.config.password || '',
-      database: this.config.database || 'master',
+      database: database || this.config.database || 'master',
       connectionTimeout: this.config.connectionTimeoutMs || 15000,
       requestTimeout: 30000,
       options: {
@@ -54,11 +61,16 @@ export class MssqlAdapter implements SqlAdapter {
         trustServerCertificate: !this.config.ssl?.rejectUnauthorized,
       },
     };
-    this.pool = new sql.ConnectionPool(cfg);
+    return new sql.ConnectionPool(cfg);
+  }
+
+  async connect(): Promise<void> {
+    this.pool = this.createPool();
     await this.pool.connect();
   }
 
   async disconnect(): Promise<void> {
+    for (const task of this.running) task.abort();
     if (this.pool) {
       await this.pool.close().catch(() => {});
       this.pool = null;
@@ -259,20 +271,57 @@ export class MssqlAdapter implements SqlAdapter {
   }
 
   async executeQuery(sqlText: string, database?: string): Promise<QueryExecutionResponse> {
+    return this.runQuery(sqlText, database);
+  }
+
+  private async runQuery(sqlText: string, database?: string,
+    bound?: { values: BoundValue[]; signal?: AbortSignal }): Promise<QueryExecutionResponse> {
+    const values = bound && validateBoundSql(sqlText, bound.values, 'mssql').values;
+    if (values) {
+      // A semicolon is optional between independent T-SQL commands. Require a complete grammar.
+      try { manualStatement(sqlText, 'mssql', database || '', values.length); }
+      catch { throw Error('SQL Server 参数绑定仅支持单条简单的 SELECT、INSERT、UPDATE 或 DELETE。'); }
+    }
     const pool = this.ensurePool();
-    const statements = splitSqlStatements(sqlText);
+    const statements = values ? [sqlText] : splitSqlStatements(sqlText);
     const results: QueryResultSet[] = [];
     const totalStart = performance.now();
     let hasError = false;
 
     for (const stmtSql of statements) {
       const start = performance.now();
+      const task = new AbortController();
+      const abort = () => task.abort();
+      let scoped: sql.ConnectionPool | undefined;
       try {
         if (this.readOnly) assertReadOnlySql(stmtSql,'mssql');
-        const batchSql = database ? `USE ${quoteIdent(database, 'mssql')};\n${stmtSql}` : stmtSql;
-        const request = pool.request();
+        if (values) {
+          if (bound?.signal?.aborted) task.abort();
+          task.signal.throwIfAborted();
+          bound?.signal?.addEventListener('abort', abort, { once: true });
+          this.running.add(task);
+          // Select the target through the connection config, never by prefixing a bound query.
+          if (database && database !== (this.config.database || 'master')) {
+            scoped = this.createPool(database);
+            await scoped.connect();
+            task.signal.throwIfAborted();
+          }
+        }
+        const batchSql = !values && database ? `USE ${quoteIdent(database, 'mssql')};\n${stmtSql}` : stmtSql;
+        const request = (scoped ?? pool).request();
+        if (values) {
+          task.signal.addEventListener('abort', () => request.cancel(), { once: true });
+          values.forEach((value, i) => {
+            const type = typeof value === 'boolean' ? sql.Bit :
+              typeof value !== 'number' ? sql.NVarChar(sql.MAX) :
+              !Number.isInteger(value) ? sql.Float :
+              value < -2147483648 || value > 2147483647 ? sql.BigInt : sql.Int;
+            request.input('cb' + (i + 1), type, value);
+          });
+        }
         request.arrayRowMode = true;
         const res = await request.query<unknown[]>(batchSql);
+        task.signal.throwIfAborted();
         const durationMs = Math.round(performance.now() - start);
 
         if (res.recordset) {
@@ -309,9 +358,15 @@ export class MssqlAdapter implements SqlAdapter {
           rows: [],
           rowCount: 0,
           durationMs: Math.round(performance.now() - start),
-          error: err instanceof Error ? err.message : String(err),
+          cancelled: task.signal.aborted,
+          error: task.signal.aborted ? '已取消查询。已提交的更改不会自动撤销。' :
+            values ? boundError : err instanceof Error ? err.message : String(err),
         });
         break;
+      } finally {
+        bound?.signal?.removeEventListener('abort', abort);
+        this.running.delete(task);
+        await scoped?.close().catch(() => {});
       }
     }
 

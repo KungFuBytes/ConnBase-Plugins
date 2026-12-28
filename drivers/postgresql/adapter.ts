@@ -24,6 +24,7 @@ import {
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { ManualSessions } from '../manualTransaction';
+import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import { Client, Pool, types, type PoolConfig } from 'pg';
 
@@ -53,6 +54,8 @@ export class PostgresAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = {
       'sql.safe-mutations': true, 'sql.cancel-query': true,
+      'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
+        this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -408,8 +411,8 @@ export class PostgresAdapter implements SqlAdapter {
           const result = await client.query('BEGIN');
           if (result.command !== 'BEGIN') throw Error('服务端未确认开启事务。');
         },
-        async execute(sql, statement) {
-          const result = await client.query({ text: sql, rowMode: 'array' });
+        async execute(sql, statement, _check, values) {
+          const result = await client.query({ text: sql, rowMode: 'array', values });
           if (result.command !== statement.command) throw Error('服务端语句类型与预期不符。');
           return {
             names: result.fields.map(f => f.name), rows: result.rows,
@@ -428,8 +431,13 @@ export class PostgresAdapter implements SqlAdapter {
   }
 
   async executeQuery(sql: string, database?: string, signal?: AbortSignal): Promise<QueryExecutionResponse> {
+    return this.runQuery(sql, database, signal);
+  }
+
+  private async runQuery(sql: string, database?: string, signal?: AbortSignal, bound?: { values: BoundValue[] }): Promise<QueryExecutionResponse> {
+    const values = bound && validateBoundSql(sql, bound.values, 'postgresql').values;
     const pool = this.getPool(database);
-    const statements = splitSqlStatements(sql);
+    const statements = values ? [sql] : splitSqlStatements(sql);
     const results: QueryResultSet[] = [];
     const totalStart = performance.now();
     let hasError = false;
@@ -456,7 +464,11 @@ export class PostgresAdapter implements SqlAdapter {
         try {
           if (task.signal.aborted) throw Error(stopped);
           if (this.readOnly) assertReadOnlySql(stmtSql,'postgresql');
-          const res = await client.query({text: stmtSql, rowMode:'array'});
+          if (values && this.readOnly) {
+            await client.query('BEGIN READ ONLY');
+            if (task.signal.aborted) throw Error(stopped);
+          }
+          const res = await client.query({text: stmtSql, rowMode:'array', values});
           if (task.signal.aborted) throw Error(stopped);
           const durationMs = Math.round(performance.now() - start);
           const labels = uniqueLabels(res.fields.map(f => f.name));
@@ -491,7 +503,7 @@ export class PostgresAdapter implements SqlAdapter {
             durationMs: Math.round(performance.now() - start),
             cancelled: task.signal.aborted,
             error: task.signal.aborted ? (released ? '已停止等待，请核对服务端执行状态。' : stopped) :
-              err instanceof Error ? err.message : String(err),
+              values ? boundError : err instanceof Error ? err.message : String(err),
           });
           break;
         }

@@ -24,9 +24,9 @@ test('a local implementation, panel or manifest selects only its own package', (
 
 test('shared driver changes affect every declared consumer', () => {
   assert.deepEqual(affected('drivers/tableStream.ts'), ['kingbase','mysql','oceanbase','opengauss','postgresql','sqlite']);
-  for (const file of ['drivers/manualSql.ts', 'drivers/manualTransaction.ts']) {
-    assert.deepEqual(affected(file), ['kingbase', 'mysql', 'oceanbase', 'opengauss', 'postgresql']);
-  }
+  assert.deepEqual(affected('drivers/manualTransaction.ts'), ['kingbase', 'mysql', 'oceanbase', 'opengauss', 'postgresql']);
+  assert.deepEqual(affected('drivers/manualSql.ts'), ['kingbase','mssql','mysql','oceanbase','opengauss','postgresql']);
+  assert.deepEqual(affected('drivers/boundSql.ts'), ['kingbase','mssql','mysql','oceanbase','opengauss','postgresql','sqlite']);
   assert.deepEqual(affected('drivers/mysql/adapter.ts'), ['mysql', 'oceanbase']);
   assert.deepEqual(affected('drivers/postgresql/package.json'), ['kingbase', 'opengauss', 'postgresql']);
   assert.equal(affected('connectors/build.mjs').length, 12);

@@ -1,5 +1,5 @@
-type Engine = 'mysql' | 'postgresql';
-type Token = { kind: 'word' | 'quoted' | 'value' | 'operator'; text: string };
+type Engine = 'mysql' | 'postgresql' | 'mssql';
+type Token = { kind: 'word' | 'quoted' | 'value' | 'operator' | 'parameter'; text: string };
 export type ManualStatement = { command: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE'; table?: string };
 
 function reject(): never {
@@ -8,30 +8,38 @@ function reject(): never {
 
 // Positive grammar only. Do not split and forward the first part of a script.
 // Reject escapes whose interpretation depends on server options and all comment forms.
-function tokenize(sql: string, engine: Engine) {
+function tokenize(sql: string, engine: Engine, boundCount: number) {
   if (typeof sql !== 'string' || sql.includes('\0')) reject();
   const tokens: Token[] = [];
   const identifierQuote = engine === 'mysql' ? '`' : '"';
   const word = /[A-Za-z_][A-Za-z_0-9]*/y;
   const number = /\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
   const operator = /<=|>=|<>|!=|[(),.*+%=<>\/-]/y;
-  let i = 0;
+  let i = 0, bound = 0;
   while (i < sql.length) {
     const c = sql[i];
     if (/[ \r\n\t]/.test(c)) { i++; continue; }
     if (c === ';' && /^[ \r\n\t]*$/.test(sql.slice(i + 1))) break;
     if (sql.startsWith('--', i) || sql.startsWith('/*', i)) reject();
-    if (c === "'" || c === identifierQuote) {
+    if (c === '?' || c === '$' || c === '@') {
+      const marker = engine === 'mysql' ? '?' : engine === 'postgresql' ? '$' + (bound + 1) : '@cb' + (bound + 1);
+      if (++bound > boundCount || !sql.startsWith(marker, i)) reject();
+      tokens.push({ kind: 'parameter', text: marker });
+      i += marker.length;
+      continue;
+    }
+    if (c === "'" || c === identifierQuote || (engine === 'mssql' && c === '[')) {
+      const quote = c === '[' ? ']' : c;
       const start = ++i;
       for (;;) {
         if (i >= sql.length || sql[i] === '\\') reject();
-        if (sql[i] !== c) { i++; continue; }
-        if (sql[i + 1] !== c) break;
+        if (sql[i] !== quote) { i++; continue; }
+        if (sql[i + 1] !== quote) break;
         i += 2;
       }
       const raw = sql.slice(start, i++);
       if (c !== "'" && (!raw || raw.includes('.') || /[\r\n]/.test(raw))) reject();
-      tokens.push(c === "'" ? { kind: 'value', text: '' } : { kind: 'quoted', text: raw.replaceAll(c + c, c) });
+      tokens.push(c === "'" ? { kind: 'value', text: '' } : { kind: 'quoted', text: raw.replaceAll(quote + quote, quote) });
       continue;
     }
     word.lastIndex = number.lastIndex = operator.lastIndex = i;
@@ -41,6 +49,7 @@ function tokenize(sql: string, engine: Engine) {
     tokens.push({ kind: word.lastIndex ? 'word' : number.lastIndex ? 'value' : 'operator', text });
     i += text.length;
   }
+  if (bound !== boundCount) reject();
   return tokens;
 }
 
@@ -53,8 +62,8 @@ const reserved = new Set((
 ).split(' '));
 
 /** A single-table subset. No nested selects, session variables, DDL, routines, casts or compound statements. */
-export function manualStatement(sql: string, engine: Engine, database: string): ManualStatement {
-  const tokens = tokenize(sql, engine);
+export function manualStatement(sql: string, engine: Engine, database: string, boundCount = 0): ManualStatement {
+  const tokens = tokenize(sql, engine, boundCount);
   let i = 0;
   const at = () => tokens[i];
   const keyword = () => at()?.kind === 'word' ? at().text.toUpperCase() : at()?.kind === 'operator' ? at().text : '';
@@ -82,12 +91,13 @@ export function manualStatement(sql: string, engine: Engine, database: string): 
   }
   function literal() {
     if (take('NULL', 'TRUE', 'FALSE')) return;
+    if (at()?.kind === 'parameter') { i++; return; }
     const signed = take('+', '-');
     if (at()?.kind !== 'value' || (signed && !at().text)) reject();
     i++;
   }
   function atom() {
-    if (at()?.kind === 'value' || ['+', '-', 'TRUE', 'FALSE', 'NULL'].includes(keyword())) literal();
+    if (at()?.kind === 'value' || at()?.kind === 'parameter' || ['+', '-', 'TRUE', 'FALSE', 'NULL'].includes(keyword())) literal();
     else name();
   }
   function expression() {
@@ -114,10 +124,15 @@ export function manualStatement(sql: string, engine: Engine, database: string): 
     } else expression();
     if (take('AS')) name();
   }
+  function integer() {
+    if (at()?.kind !== 'parameter' && (at()?.kind !== 'value' || !/^\d+$/.test(at().text))) reject();
+    i++;
+  }
   const command = keyword();
   let target: string | undefined;
   if (take('SELECT')) {
     take('DISTINCT');
+    if (engine === 'mssql' && take('TOP')) { need('('); integer(); need(')'); }
     list(projected);
     if (take('FROM')) target = table();
   } else if (take('INSERT')) {
@@ -137,8 +152,7 @@ export function manualStatement(sql: string, engine: Engine, database: string): 
   if (command !== 'INSERT' && take('WHERE')) predicate();
   if (command === 'SELECT') {
     if (take('ORDER')) { need('BY'); list(() => { name(); take('ASC', 'DESC'); }); }
-    if (take('LIMIT')) {
-      const integer = () => { if (at()?.kind !== 'value' || !/^\d+$/.test(at().text)) reject(); i++; };
+    if (engine !== 'mssql' && take('LIMIT')) {
       integer();
       if (take('OFFSET')) integer();
     }

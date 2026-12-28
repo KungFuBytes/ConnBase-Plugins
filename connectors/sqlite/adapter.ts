@@ -20,6 +20,7 @@ import {
   type TableStructure,
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../../drivers/sqlGrid';
+import { boundError, validateBoundSql, type BoundValue } from '../../drivers/boundSql';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
@@ -28,6 +29,54 @@ import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url&inline';
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
+
+class SqliteSessionError extends Error {}
+
+// export() reopens only main. A temporary object can shadow a table in main,
+// so a copied statement could silently resolve its target to another table.
+function requireStandalone(db: SqlJsDatabase) {
+  const databases = db.exec('PRAGMA database_list')[0]?.values;
+  if (!databases?.some(row => row[1] === 'main') ||
+      databases.some(row => row[1] !== 'main' && row[1] !== 'temp') ||
+      db.exec('SELECT 1 FROM temp.sqlite_master LIMIT 1')[0]?.values.length) {
+    throw new SqliteSessionError('SQLite 会话存在临时对象或附加库，无法独立写入或导出。请先清理临时对象并分离附加库。');
+  }
+}
+
+// sql.js does not expose sqlite3_get_autocommit. A failed BEGIN must never
+// be paired with a ROLLBACK since the transaction belongs to the SQL editor.
+function inTransaction(db: SqlJsDatabase) {
+  try { db.run('BEGIN'); }
+  catch (err) {
+    if (err instanceof Error && err.message === 'cannot start a transaction within a transaction') return true;
+    throw err;
+  }
+  db.run('ROLLBACK');
+  return false;
+}
+
+function writeTransaction(db: SqlJsDatabase, write: () => void) {
+  requireStandalone(db);
+  db.run('BEGIN');
+  try {
+    write();
+    db.run('COMMIT');
+  } catch (err) {
+    try { db.run('ROLLBACK'); } catch { /* SQLite may already have rolled back. */ }
+    throw err;
+  }
+}
+
+async function writableCopy(original: SqlJsDatabase) {
+  if (inTransaction(original)) throw new SqliteSessionError('请先提交或回滚当前 SQL 事务。');
+  requireStandalone(original);
+  const SQL = await loadSqlJs();
+  const data = original.export();
+  original.run('PRAGMA foreign_keys=ON');
+  const db = new SQL.Database(data);
+  db.run('PRAGMA foreign_keys=ON');
+  return db;
+}
 
 export async function loadSqlJs(): Promise<SqlJsStatic> {
   sqlJsPromise ??= initSqlJs({ wasmBinary: Buffer.from(wasmUrl.slice(wasmUrl.indexOf(',') + 1), 'base64') });
@@ -49,6 +98,7 @@ export class SqliteAdapter implements SqlAdapter {
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows,
+      'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows}) };
   }
 
@@ -83,7 +133,7 @@ export class SqliteAdapter implements SqlAdapter {
   }
 
   private ensureDb(): SqlJsDatabase {
-    if (this.busy) throw Error('当前 SQLite 会话正在传输，请稍后重试。');
+    if (this.busy) throw Error('当前 SQLite 会话忙，请稍后重试。');
     if (!this.db) throw new Error('SQLite database is not connected.');
     return this.db;
   }
@@ -98,6 +148,7 @@ export class SqliteAdapter implements SqlAdapter {
 
   private saveToDisk(source = this.db): void {
     if (this.isMemory || this.readOnly || !this.db) return;
+    requireStandalone(source!);
     const data = source!.export();
     source!.run('PRAGMA foreign_keys=ON');
     const temp = this.filePath+'.'+randomUUID()+'.tmp';
@@ -111,15 +162,15 @@ export class SqliteAdapter implements SqlAdapter {
     } finally { fs.rmSync(temp,{force:true}); }
   }
 
-  private async exclusive(parent: AbortSignal, work: (db: SqlJsDatabase, signal: AbortSignal) => Promise<void>) {
+  private async exclusive<T>(parent: AbortSignal, work: (db: SqlJsDatabase, signal: AbortSignal) => Promise<T>) {
     const db = this.ensureDb();
     parent.throwIfAborted();
     const controller = new AbortController();
     const abort = () => controller.abort();
     parent.addEventListener('abort',abort,{once:true});
     const done = Promise.resolve().then(()=>work(db,controller.signal));
-    this.busy = {abort,done:done.catch(()=>{})};
-    try { await done; }
+    this.busy = {abort,done:done.then(()=>{},()=>{})};
+    try { return await done; }
     finally { this.busy=undefined; parent.removeEventListener('abort',abort); }
   }
 
@@ -135,14 +186,10 @@ export class SqliteAdapter implements SqlAdapter {
 
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.exclusive(parent,async (original,signal) => {
     if (this.readOnly) throw Error('只读连接不能写入。');
-    const SQL = await loadSqlJs();
     // sql.js export closes its database. Work in a private copy until both
     // the database commit and, for a file, the atomic rename have succeeded.
-    const data = original.export();
-    original.run('PRAGMA foreign_keys=ON');
-    const db = new SQL.Database(data);
+    const db = await writableCopy(original);
     try {
-      db.run('PRAGMA foreign_keys=ON');
       db.run('BEGIN');
       const hooks=db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1",[req.table]);
       try { if (hooks.step()) throw Error('不支持带触发器的目标表。'); }
@@ -319,6 +366,59 @@ export class SqliteAdapter implements SqlAdapter {
     };
   }
 
+  private executeBound = async (sql: string, input: BoundValue[], _database?: string,
+    signal = new AbortController().signal): Promise<QueryExecutionResponse> => {
+    const { values, command } = validateBoundSql(sql, input, 'sqlite');
+    const start = performance.now();
+    let cancelled = signal.aborted;
+    try {
+      if (this.readOnly) assertReadOnlySql(sql, 'sqlite');
+      const result = await this.exclusive(signal, async (original, task) => {
+        let db = original;
+        try {
+          task.throwIfAborted();
+          // WITH may end in DML, including RETURNING. Stage all potential writes
+          // until iteration, cancellation checks and atomic persistence succeed.
+          if (!this.readOnly && command !== 'SELECT' && command !== 'EXPLAIN') {
+            db = await writableCopy(original);
+          }
+          task.throwIfAborted();
+          const stmt = db.prepare(sql, values.map(v => typeof v === 'boolean' ? Number(v) : v));
+          const rows: Record<string, unknown>[] = [];
+          let labels: string[];
+          try {
+            labels = uniqueLabels(stmt.getColumnNames());
+            while (stmt.step()) {
+              rows.push(namedRow(labels, stmt.get()));
+              if (rows.length % 256 === 0) {
+                await new Promise<void>(resolve => setImmediate(resolve));
+                task.throwIfAborted();
+              }
+            }
+          } finally { stmt.free(); }
+          task.throwIfAborted();
+          const affectedRows = labels.length ? undefined : db.getRowsModified();
+          if (db !== original) {
+            this.saveToDisk(db);
+            this.db = db;
+            original.close();
+          }
+          return { sql, columns: labels.map(name => ({ name })), rows, rowCount: rows.length, affectedRows,
+            durationMs: Math.round(performance.now() - start) };
+        } finally {
+          cancelled = task.aborted;
+          if (db !== original && this.db !== db) db.close();
+        }
+      });
+      return { results: [result], hasError: false, totalDurationMs: result.durationMs };
+    } catch (err) {
+      const durationMs = Math.round(performance.now() - start);
+      return { results: [{ sql, columns: [], rows: [], rowCount: 0, cancelled, durationMs,
+        error: cancelled ? '已取消查询。' : err instanceof SqliteSessionError ? err.message : boundError }],
+        hasError: true, totalDurationMs: durationMs };
+    }
+  };
+
   async executeQuery(sql: string): Promise<QueryExecutionResponse> {
     const db = this.ensureDb();
     const statements = splitSqlStatements(sql);
@@ -387,8 +487,13 @@ export class SqliteAdapter implements SqlAdapter {
       }
     }
 
-    if (shouldPersist && !hasError) {
-      this.saveToDisk();
+    if (shouldPersist && !hasError && !this.isMemory && !this.readOnly && !inTransaction(db)) {
+      try { this.saveToDisk(); }
+      catch (err) {
+        if (!(err instanceof SqliteSessionError)) throw err;
+        hasError = true;
+        results[results.length - 1].error = 'SQL 已在内存中执行，未写入文件。' + err.message;
+      }
     }
 
     return {
@@ -414,21 +519,16 @@ export class SqliteAdapter implements SqlAdapter {
     let affectedRows = 0;
 
     try {
-      db.run('BEGIN TRANSACTION;');
-      for (const [index, command] of commands.entries()) {
-        db.run(command.sql, command.args);
-        statements.push(command.sql);
-        affectedRows += expectOne(db.getRowsModified(), index);
-      }
-      db.run('COMMIT;');
+      writeTransaction(db, () => {
+        for (const [index, command] of commands.entries()) {
+          db.run(command.sql, command.args);
+          statements.push(command.sql);
+          affectedRows += expectOne(db.getRowsModified(), index);
+        }
+      });
       this.saveToDisk();
       return { success: true, executedStatements: statements, affectedRows };
     } catch (err) {
-      try {
-        db.run('ROLLBACK;');
-      } catch {
-        // ignore rollback failure
-      }
       return {
         success: false,
         executedStatements: statements,
@@ -481,19 +581,12 @@ export class SqliteAdapter implements SqlAdapter {
     }
 
     try {
-      db.run('BEGIN TRANSACTION;');
-      for (const s of statements) {
-        db.run(s);
-      }
-      db.run('COMMIT;');
+      writeTransaction(db, () => {
+        for (const s of statements) db.run(s);
+      });
       this.saveToDisk();
       return { success: true, statements };
     } catch (err) {
-      try {
-        db.run('ROLLBACK;');
-      } catch {
-        // ignore
-      }
       return {
         success: false,
         statements,

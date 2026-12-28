@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { isBuiltin, createRequire } from 'node:module';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileFunction } from 'node:vm';
 import { bundleDriver } from './build.mjs';
@@ -30,6 +31,14 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     }
     assert.equal(runtime.profile.capabilities.includes('sql.manual-transaction'),
       typeof db.capabilities?.['sql.manual-transaction'] === 'function');
+    assert.equal(runtime.profile.capabilities.includes('sql.bound-query'),
+      typeof db.capabilities?.['sql.bound-query'] === 'function');
+    if (['mysql','oceanbase','postgresql','kingbase','opengauss','sqlite','mssql'].includes(entry.name)) {
+      const bound = db.capabilities['sql.bound-query'];
+      assert.equal(typeof bound, 'function');
+      await assert.rejects(bound('SELECT 1; SELECT 2', [1]), /原生参数/);
+      await assert.rejects(bound('SELECT 1', undefined), /原生参数/);
+    }
     if (runtime.profile.capabilities.includes('sql.manual-transaction')) {
       assert.equal(typeof db.capabilities['sql.manual-transaction'], 'function');
       assert.equal(db.capabilities['sql.safe-mutations'], true);
@@ -45,6 +54,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
         assert.equal(typeof db.capabilities['mysql.binlog.read'][method], 'function');
     }
     if (entry.name === 'sqlite') {
+      await verifySqliteBindings(mod.exports.createAdapter);
       try {
         await db.connect();
         const query = await db.executeQuery('SELECT 41 + 1 AS answer');
@@ -73,4 +83,81 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       }
     }
   });
+}
+
+async function verifySqliteBindings(createAdapter) {
+  const dir = mkdtempSync(join(tmpdir(), 'connbase-sqlitedb-'));
+  const file = join(dir,'bound.sqlite');
+  const make = (filePath, readOnly = false) => createAdapter({type:'sqlite', filePath, readOnly},'',0,false);
+  try {
+    for (const path of [':memory:', file]) {
+      const db = make(path);
+      await db.connect();
+      try {
+        const run = db.capabilities['sql.bound-query'];
+        const secret = "a'; DROP TABLE t; -- ?";
+        const query = "SELECT ? AS v, ? AS v, ? AS n, ? AS flag, '?;' AS literal";
+        const result = (await run(query, [secret, 2.5, null, true])).results[0];
+        assert.equal(result.sql, query);
+        assert.deepEqual(result.rows, [{v:secret,'v (2)':2.5,n:null,flag:1,literal:'?;'}]);
+        assert.equal((await db.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT UNIQUE); INSERT INTO t VALUES (1,'one'), (2,'two')")).hasError,false);
+        const read = async () => (await run('SELECT v FROM t WHERE id=?',[1])).results[0].rows[0].v;
+        assert.equal((await db.executeQuery("BEGIN; UPDATE t SET v='pending' WHERE id=1")).hasError,false);
+        assert.equal(await read(), 'pending');
+        const mutation = { type:'update',primaryKeys:{id:2}, originalValues:{v:'two'}, changes:{v:'edited'} };
+        const grid = () => db.applyMutations({database:'main', table:'t', mutations:[mutation]});
+        assert.equal((await grid()).success, false);
+        assert.equal(await read(), 'pending');
+        const ddl = {database:'main', table:'t', columns:[{status:'added',name:'n',type:'INTEGER',nullable:true}]};
+        assert.ok(db.previewDDL(ddl).length);
+        assert.equal((await db.applyDDL(ddl)).success,false);
+        assert.equal(await read(), 'pending');
+        await assert.rejects(db.capabilities['sql.verified-append']({database:'main',table:'t',fields:['id','v'],keys:['id']},
+          async push => push([{id:3, v:'three'}]), new AbortController().signal), /事务/);
+        const update = 'UPDATE t SET v=? WHERE id=?';
+        assert.equal((await run(update, [secret,2])).hasError,true);
+        assert.equal(await read(), 'pending');
+        assert.equal((await db.executeQuery('ROLLBACK')).hasError,false);
+        assert.equal(await read(), 'one');
+        assert.equal((await grid()).success,true);
+        assert.equal((await run(update,[secret,1])).results[0].affectedRows, 1);
+        assert.equal(await read(),secret);
+        const duplicate = await run(update,[secret,2]);
+        assert.equal(duplicate.hasError, true);
+        assert.ok(!JSON.stringify(duplicate).includes(secret));
+        assert.equal((await run('EXPLAIN QUERY PLAN SELECT v FROM t WHERE id=?',[1])).hasError,false);
+        const cancel = new AbortController();
+        const pending = run('WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<?) SELECT * FROM c',
+          [50000], 'main', cancel.signal);
+        setImmediate(() => cancel.abort());
+        assert.equal((await pending).results[0].cancelled,true);
+        assert.equal((await db.executeQuery("BEGIN; UPDATE t SET v='retained' WHERE id=1")).hasError,false);
+        assert.equal((await db.executeQuery('COMMIT')).hasError,false);
+        for (const [setup,cleanup,scope] of [
+          ["CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1,'temporary')", 'DROP TABLE temp.t', 'temp'],
+          ["ATTACH ':memory:' AS other; CREATE TABLE other.t (id INTEGER PRIMARY KEY,v TEXT); INSERT INTO other.t VALUES(1,'temporary')", 'DETACH other','other'],
+        ]) {
+          const setupResult = await db.executeQuery(setup);
+          if (path === file) assert.match(setupResult.results.at(-1).error,/未写入文件/);
+          else assert.equal(setupResult.hasError,false);
+          const blocked = await run(update, [secret,1]);
+          assert.match(blocked.results[0].error,/临时对象或附加库/);
+          assert.match((await grid()).error,/临时对象或附加库/);
+          assert.match((await db.applyDDL(ddl)).error,/临时对象或附加库/);
+          await assert.rejects(db.capabilities['sql.verified-append']({database:'main',table:'t',fields:['id','v'],keys:['id']},
+            async push => push([{id:3,v:'three'}]),new AbortController().signal),/临时对象或附加库/);
+          assert.deepEqual((await run('SELECT v FROM main.t WHERE id=?',[1])).results[0].rows,[{v:'retained'}]);
+          assert.deepEqual((await run('SELECT v FROM '+scope+'.t WHERE id=?',[1])).results[0].rows,[{v:'temporary'}]);
+          assert.equal((await db.executeQuery(cleanup)).hasError,false);
+        }
+      } finally { await db.disconnect(); }
+    }
+    const readOnly = make(file, true);
+    try {
+      await readOnly.connect();
+      const run = readOnly.capabilities['sql.bound-query'];
+      assert.equal((await run('DELETE FROM t WHERE id=?',[1])).hasError,true);
+      assert.deepEqual((await run('SELECT v FROM t WHERE id=?',[1])).results[0].rows, [{v:'retained'}]);
+    } finally { await readOnly.disconnect(); }
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 }

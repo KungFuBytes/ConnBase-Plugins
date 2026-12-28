@@ -24,6 +24,7 @@ import {
 } from '../../sdk/driver';
 import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { ManualSessions } from '../manualTransaction';
+import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { createConnection } from 'mysql2';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import net from 'node:net';
@@ -55,6 +56,8 @@ export class MysqlAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = {
       'sql.safe-mutations': true, 'sql.cancel-query': true,
+      'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
+        this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -385,7 +388,7 @@ export class MysqlAdapter implements SqlAdapter {
       db.on('end', lost);
       return {
         begin: async () => { await db.query({ sql: 'START TRANSACTION', timeout: 10000 }); },
-        async execute(sql, statement, check) {
+        async execute(sql, statement, check, values) {
           if (statement.command !== 'SELECT') {
             const table = statement.table!;
             // Pin the target with a transaction-scoped metadata lock before
@@ -401,7 +404,9 @@ export class MysqlAdapter implements SqlAdapter {
               throw Error('手动事务只允许写入已核实的 InnoDB 基表。');
             }
           }
-          const [result, fields] = await db.query({ sql, rowsAsArray: true });
+          const [result, fields] = values
+            ? await db.execute({ sql, rowsAsArray: true }, values)
+            : await db.query({ sql, rowsAsArray: true });
           if (!Array.isArray(result)) {
             const header = result as ResultSetHeader;
             if (!(header.serverStatus & 1)) throw Error('服务端事务已结束，请核对数据库。');
@@ -421,8 +426,13 @@ export class MysqlAdapter implements SqlAdapter {
   }
 
   async executeQuery(sql: string, database?: string, signal?:AbortSignal): Promise<QueryExecutionResponse> {
+    return this.runQuery(sql, database, signal);
+  }
+
+  private async runQuery(sql: string, database?: string, signal?: AbortSignal, bound?: { values: BoundValue[] }): Promise<QueryExecutionResponse> {
+    const values = bound && validateBoundSql(sql, bound.values, 'mysql').values;
     const pool = this.ensurePool();
-    const statements = splitSqlStatements(sql);
+    const statements = values ? [sql] : splitSqlStatements(sql);
     const stopped='已取消查询。已提交的更改不会自动撤销。';
     if(signal?.aborted)throw new Error(stopped);
     const conn = await pool.getConnection();
@@ -463,7 +473,9 @@ export class MysqlAdapter implements SqlAdapter {
           if(task.signal.aborted) throw new Error(stopped);
           if(this.readOnly) assertReadOnlySql(stmtSql,'mysql');
           executing=true;
-          const [res, fields] = await conn.query({ sql: stmtSql, rowsAsArray: true });
+          const [res, fields] = values
+            ? await conn.execute({ sql: stmtSql, rowsAsArray: true }, values)
+            : await conn.query({ sql: stmtSql, rowsAsArray: true });
           executing=false;
           if(task.signal.aborted)throw new Error(stopped);
           const durationMs = Math.round(performance.now() - start);
@@ -505,7 +517,7 @@ export class MysqlAdapter implements SqlAdapter {
             durationMs: Math.round(performance.now() - start),
             cancelled: task.signal.aborted,
             error: uncertain ? '已停止等待，无法确认服务端执行状态，请核对结果。' :
-              task.signal.aborted ? stopped : err instanceof Error ? err.message : String(err),
+              task.signal.aborted ? stopped : values ? boundError : err instanceof Error ? err.message : String(err),
           });
           break;
         }

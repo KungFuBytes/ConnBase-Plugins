@@ -1,10 +1,11 @@
 import type { QueryExecutionResponse } from '../sdk/driver';
+import { boundError, validateBoundSql, type BoundValue } from './boundSql';
 import { manualStatement, type ManualStatement } from './manualSql';
 import { namedRow, uniqueLabels } from './sqlGrid';
 
 export interface TransactionConnection {
   begin(): Promise<void>;
-  execute(sql: string, statement: ManualStatement, check: () => void): Promise<{
+  execute(sql: string, statement: ManualStatement, check: () => void, values?: BoundValue[]): Promise<{
     names: string[]; rows: unknown[][]; affectedRows?: number;
   }>;
   finish(commit: boolean): Promise<void>;
@@ -22,6 +23,7 @@ class Transaction {
   private rejectActive?: (error: Error) => void;
   private cleanup?: Promise<void>;
   private cancelled = false;
+  private hasBound = false;
 
   constructor(
     private readonly engine: 'mysql' | 'postgresql',
@@ -68,7 +70,9 @@ class Transaction {
       await this.run(() => connection.begin());
       this.state = 'idle';
       return {
-        execute: this.execute, finish: this.finish,
+        execute: (sql: string, signal?: AbortSignal) => this.execute(sql, signal),
+        executeBound: (sql: string, values: BoundValue[], signal?: AbortSignal) => this.execute(sql, signal, { values }),
+        finish: this.finish,
         active: () => !this.cancelled && (this.state === 'idle' || this.state === 'executing'),
       };
     } catch (error) {
@@ -87,15 +91,17 @@ class Transaction {
     this.rejectActive?.(Error('已取消查询，手动事务已停止。'));
   };
 
-  private execute = async (sql: string, signal?: AbortSignal): Promise<QueryExecutionResponse> => {
+  private async execute(sql: string, signal?: AbortSignal, bound?: { values: BoundValue[] }): Promise<QueryExecutionResponse> {
     if (this.state !== 'idle') throw Error(this.state === 'closed' ? closed : '手动事务正在执行其他操作。');
     const start = performance.now();
     this.state = 'executing';
     signal?.addEventListener('abort', this.abort, { once: true });
     try {
       if (signal?.aborted) throw Error('已取消查询。');
-      const statement = manualStatement(sql, this.engine, this.database);
-      const result = await this.run(() => this.connection!.execute(sql, statement, this.check));
+      const values = bound && validateBoundSql(sql, bound.values, this.engine).values;
+      const statement = manualStatement(sql, this.engine, this.database, values?.length);
+      this.hasBound ||= !!values;
+      const result = await this.run(() => this.connection!.execute(sql, statement, this.check, values));
       const names = uniqueLabels(result.names);
       const rows = result.rows.map(row => namedRow(names, row));
       const durationMs = Math.round(performance.now() - start);
@@ -108,7 +114,8 @@ class Transaction {
         }],
       };
     } catch (cause) {
-      let error = cause instanceof Error ? cause.message : String(cause);
+      let error = this.cancelled || signal?.aborted ? '已取消查询，手动事务已停止。'
+        : this.hasBound ? boundError : cause instanceof Error ? cause.message : String(cause);
       if (this.cleanup) await this.cleanup;
       else if (this.connection) {
         this.state = 'idle';
@@ -122,7 +129,7 @@ class Transaction {
     } finally {
       signal?.removeEventListener('abort', this.abort);
     }
-  };
+  }
 
   readonly finish = async (commit: boolean): Promise<void> => {
     if (typeof commit !== 'boolean') throw Error('请明确选择提交或回滚。');
@@ -140,7 +147,8 @@ class Transaction {
     try {
       await this.run(() => this.connection!.finish(commit));
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+      // Deferred constraint errors can contain values bound in an earlier statement.
+      const reason = this.hasBound ? boundError : error instanceof Error ? error.message : String(error);
       if (commit) throw Error('未能确认事务提交结果，请核对数据库。' + reason);
       throw Error('未能确认回滚结果。' + reason);
     } finally {
