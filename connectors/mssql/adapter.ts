@@ -1,7 +1,6 @@
 import {
   assertReadOnlySql,
   buildDDLStatements,
-  buildMutationSql,
   qualifyTable,
   quoteIdent,
   splitSqlStatements,
@@ -22,11 +21,13 @@ import {
   type TableMeta,
   type TableStructure,
 } from '../../sdk/driver';
+import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../../drivers/sqlGrid';
 import sql from 'mssql';
 
 const SYSTEM_MSSQL_DBS = new Set(['master', 'tempdb', 'model', 'msdb']);
 
 export class MssqlAdapter implements SqlAdapter {
+  readonly capabilities = { 'sql.safe-mutations': true };
   readonly kind = 'sql' as const;
   private pool: sql.ConnectionPool | null = null;
   private readonly readOnly: boolean;
@@ -269,12 +270,17 @@ export class MssqlAdapter implements SqlAdapter {
       try {
         if (this.readOnly) assertReadOnlySql(stmtSql,'mssql');
         const batchSql = database ? `USE ${quoteIdent(database, 'mssql')};\n${stmtSql}` : stmtSql;
-        const res = await pool.request().query(batchSql);
+        const request = pool.request();
+        request.arrayRowMode = true;
+        const res = await request.query<unknown[]>(batchSql);
         const durationMs = Math.round(performance.now() - start);
 
         if (res.recordset) {
-          const rows = res.recordset as Record<string, unknown>[];
-          const cols = Object.keys(res.recordset.columns || {}).map((name) => ({ name }));
+          const metadata = res.columns?.[0];
+          if (!metadata) throw Error('未收到结果集列名。');
+          const labels = uniqueLabels(metadata.map(c => c.name));
+          const rows = res.recordset.map(row => namedRow(labels, row));
+          const cols = labels.map(name => ({name}));
           results.push({
             sql: stmtSql,
             columns: cols.length > 0 ? cols : rows[0] ? Object.keys(rows[0]).map((name) => ({ name })) : [],
@@ -326,17 +332,20 @@ export class MssqlAdapter implements SqlAdapter {
       };
     }
     const pool = this.ensurePool();
-    const statements = req.mutations.map((m) =>
-      buildMutationSql(m, req.table, 'mssql', req.database, req.schema || 'dbo')
-    );
+    let commands;
+    try { commands = compileBatch(req, 'mssql'); } catch (err) { return failedBatch(err); }
+    const statements: string[] = [];
     const tx = new sql.Transaction(pool);
     let affectedRows = 0;
 
     try {
       await tx.begin();
-      for (const s of statements) {
-        const res = await new sql.Request(tx).query(s);
-        affectedRows += (res.rowsAffected || []).reduce((a, b) => a + b, 0);
+      for (const [index, command] of commands.entries()) {
+        const request = new sql.Request(tx);
+        command.args.forEach((value, i) => request.input('p' + (i + 1), value));
+        const res = await request.query(command.sql);
+        statements.push(command.sql);
+        affectedRows += expectOne(res.rowsAffected.reduce((a, b) => a + b, 0), index);
       }
       await tx.commit();
       return { success: true, executedStatements: statements, affectedRows };

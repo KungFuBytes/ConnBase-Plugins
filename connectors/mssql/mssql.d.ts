@@ -19,12 +19,15 @@ declare module 'mssql' {
     }
 
     export interface IResult<T = Record<string, unknown>> {
+      columns?: { name: string }[][];
       recordset?: IRecordSet<T>;
       recordsets: IRecordSet<T>[];
       rowsAffected: number[];
     }
 
     export class Request {
+      arrayRowMode: boolean;
+      input(name: string, value: unknown): this;
       constructor(parent?: ConnectionPool | Transaction);
       query<T = Record<string, unknown>>(command: string): Promise<IResult<T>>;
     }

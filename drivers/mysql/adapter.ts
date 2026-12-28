@@ -2,7 +2,6 @@ import {
   READ_ONLY_ERROR,
   assertReadOnlySql,
   buildDDLStatements,
-  buildMutationSql,
   buildTlsOptions,
   qualifyTable,
   quoteIdent,
@@ -23,6 +22,7 @@ import {
   type TableMeta,
   type TableStructure,
 } from '../../sdk/driver';
+import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -36,6 +36,7 @@ const SYSTEM_MYSQL_DBS = new Set([
 ]);
 
 export class MysqlAdapter implements SqlAdapter {
+  readonly capabilities: Readonly<Record<string, unknown>> = { 'sql.safe-mutations': true, 'sql.cancel-query': true };
   readonly kind = 'sql' as const;
   private pool: Pool | null = null;
   private controlOptions?: mysql.ConnectionOptions;
@@ -172,7 +173,7 @@ export class MysqlAdapter implements SqlAdapter {
       type: String(r.COLUMN_TYPE),
       nullable: String(r.IS_NULLABLE) === 'YES',
       defaultValue: r.COLUMN_DEFAULT === null || r.COLUMN_DEFAULT === undefined ? null : String(r.COLUMN_DEFAULT),
-      primaryKey: String(r.COLUMN_KEY) === 'PRI',
+      primaryKey: false,
       autoIncrement: String(r.EXTRA || '').toLowerCase().includes('auto_increment'),
       comment: r.COLUMN_COMMENT ? String(r.COLUMN_COMMENT) : undefined,
     }));
@@ -199,10 +200,13 @@ export class MysqlAdapter implements SqlAdapter {
       }
     } catch {
       // Views may not support SHOW INDEX
+      indexesMap.clear();
     }
+    const primary = new Set(indexesMap.get('PRIMARY')?.columns);
+    for (const col of columns) col.primaryKey = primary.has(col.name);
 
     const [fkRows] = await pool.query<RowDataPacket[]>(
-      `SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+      `SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
        FROM information_schema.KEY_COLUMN_USAGE
        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL`,
       [database, table]
@@ -211,6 +215,7 @@ export class MysqlAdapter implements SqlAdapter {
     const foreignKeys: ForeignKeyMeta[] = fkRows.map((r) => ({
       name: String(r.CONSTRAINT_NAME),
       column: String(r.COLUMN_NAME),
+      referencedSchema: String(r.REFERENCED_TABLE_SCHEMA),
       referencedTable: String(r.REFERENCED_TABLE_NAME),
       referencedColumn: String(r.REFERENCED_COLUMN_NAME),
     }));
@@ -319,18 +324,17 @@ export class MysqlAdapter implements SqlAdapter {
           if(task.signal.aborted) throw new Error(stopped);
           if(this.readOnly) assertReadOnlySql(stmtSql,'mysql');
           executing=true;
-          const [res, fields] = await conn.query(stmtSql);
+          const [res, fields] = await conn.query({ sql: stmtSql, rowsAsArray: true });
           executing=false;
           if(task.signal.aborted)throw new Error(stopped);
           const durationMs = Math.round(performance.now() - start);
           if (Array.isArray(res)) {
-            const rows = res as Record<string, unknown>[];
-            const columns =
-              fields && Array.isArray(fields)
-                ? fields.map((f) => ({ name: f.name }))
-                : rows.length > 0
-                  ? Object.keys(rows[0]).map((name) => ({ name }))
-                  : [];
+            if (!Array.isArray(fields) || fields.some(f => !f || Array.isArray(f))) {
+              throw Error('此调用返回多个结果集，无法安全映射列名。');
+            }
+            const labels = uniqueLabels(fields.map(f => f.name));
+            const columns = labels.map(name => ({name}));
+            const rows = (res as unknown[][]).map(values => namedRow(labels, values));
             results.push({
               sql: stmtSql,
               columns,
@@ -397,20 +401,24 @@ export class MysqlAdapter implements SqlAdapter {
       };
     }
     const pool = this.ensurePool();
-    let statements:string[];
-    try {
-      statements=req.mutations.map(m=>buildMutationSql(m,req.table,'mysql',req.database));
-    } catch (error) {
-      return {success:false,executedStatements:[],affectedRows:0,error:error instanceof Error?error.message:'无法生成变更语句。'};
-    }
+    let commands;
+    try { commands = compileBatch(req, 'mysql'); } catch (err) { return failedBatch(err); }
+    const statements: string[] = [];
     const conn = await pool.getConnection();
     let affectedRows = 0;
 
     try {
       await conn.beginTransaction();
-      for (const s of statements) {
-        const [res] = await conn.query<ResultSetHeader>(s);
-        affectedRows += res.affectedRows ?? 0;
+      // Hold the table metadata lock before checking the engine, including for empty tables.
+      await conn.query('SELECT 1 FROM ' + qualifyTable(req.table, 'mysql', req.database) + ' LIMIT 0');
+      const [engine] = await conn.execute<RowDataPacket[]>(
+        'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+        [req.database, req.table]);
+      if (engine[0]?.ENGINE !== 'InnoDB') throw Error('无法确认目标表支持事务回滚，已停止提交。');
+      for (const [index, command] of commands.entries()) {
+        const [res] = await conn.execute<ResultSetHeader>(command.sql, command.args);
+        statements.push(command.sql);
+        affectedRows += expectOne(res.affectedRows, index);
       }
       await conn.commit();
       return { success: true, executedStatements: statements, affectedRows };

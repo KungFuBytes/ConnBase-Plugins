@@ -1,7 +1,6 @@
 import {
   assertReadOnlySql,
   buildDDLStatements,
-  buildMutationSql,
   quoteIdent,
   splitSqlStatements,
   type ApplyMutationsRequest,
@@ -20,6 +19,7 @@ import {
   type TableMeta,
   type TableStructure,
 } from '../../sdk/driver';
+import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../../drivers/sqlGrid';
 import fs from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql.js';
@@ -33,6 +33,7 @@ export async function loadSqlJs(): Promise<SqlJsStatic> {
 }
 
 export class SqliteAdapter implements SqlAdapter {
+  readonly capabilities = { 'sql.safe-mutations': true };
   readonly kind = 'sql' as const;
   private db: SqlJsDatabase | null = null;
   private readonly filePath: string;
@@ -87,11 +88,11 @@ export class SqliteAdapter implements SqlAdapter {
   private queryRows(sql: string): { columns: string[]; rows: Record<string, unknown>[] } {
     const db = this.ensureDb();
     const stmt = db.prepare(sql);
-    const columns = stmt.getColumnNames();
+    const columns = uniqueLabels(stmt.getColumnNames());
     const rows: Record<string, unknown>[] = [];
     try {
       while (stmt.step()) {
-        rows.push(stmt.getAsObject() as Record<string, unknown>);
+        rows.push(namedRow(columns, stmt.get()));
       }
     } finally {
       stmt.free();
@@ -256,11 +257,11 @@ export class SqliteAdapter implements SqlAdapter {
         }
 
         const stmt = db.prepare(stmtSql);
-        const cols = stmt.getColumnNames();
+        const cols = uniqueLabels(stmt.getColumnNames());
         const rows: Record<string, unknown>[] = [];
         try {
           while (stmt.step()) {
-            rows.push(stmt.getAsObject() as Record<string, unknown>);
+            rows.push(namedRow(cols, stmt.get()));
           }
         } finally {
           stmt.free();
@@ -325,14 +326,17 @@ export class SqliteAdapter implements SqlAdapter {
       };
     }
     const db = this.ensureDb();
-    const statements = req.mutations.map((m) => buildMutationSql(m, req.table, 'sqlite'));
+    let commands;
+    try { commands = compileBatch(req, 'sqlite'); } catch (err) { return failedBatch(err); }
+    const statements: string[] = [];
     let affectedRows = 0;
 
     try {
       db.run('BEGIN TRANSACTION;');
-      for (const stmt of statements) {
-        db.run(stmt);
-        affectedRows += db.getRowsModified();
+      for (const [index, command] of commands.entries()) {
+        db.run(command.sql, command.args);
+        statements.push(command.sql);
+        affectedRows += expectOne(db.getRowsModified(), index);
       }
       db.run('COMMIT;');
       this.saveToDisk();
@@ -353,6 +357,23 @@ export class SqliteAdapter implements SqlAdapter {
   }
 
   previewDDL(req: DDLChangeRequest): string[] {
+    if (!req.isNewTable) {
+      const modified = req.columns.filter(c => c.status === 'modified');
+      if (modified.length) {
+        const info = this.queryRows('PRAGMA table_info(' + quoteIdent(req.table, 'sqlite') + ')');
+        const master = this.queryRows("SELECT sql FROM sqlite_master WHERE type='table' AND name='" + req.table.replace(/'/g, "''") + "'");
+        const auto = /\bAUTOINCREMENT\b/i.test(String(master.rows[0]?.sql ?? ''));
+        for (const col of modified) {
+          const old = info.rows.find(r => r.name === (col.originalName || col.name));
+          if (!old || col.name === old.name || String(old.type || 'TEXT') !== col.type ||
+              (Number(old.notnull) === 0) !== col.nullable || (Number(old.pk) > 0) !== col.primaryKey ||
+              (old.dflt_value ?? null) !== col.defaultValue || col.comment ||
+              (auto && Number(old.pk) > 0) !== !!col.autoIncrement) {
+            throw Error('SQLite 修改已有字段定义需要重建表，请先备份并在 SQL 编辑器中执行。');
+          }
+        }
+      }
+    }
     return buildDDLStatements({
       dialect: 'sqlite',
       database: req.database,
@@ -370,9 +391,11 @@ export class SqliteAdapter implements SqlAdapter {
       return { success: false, statements: [], error: 'Connection is in read-only mode.' };
     }
     const db = this.ensureDb();
-    const statements = this.previewDDL(req);
+    let statements;
+    try { statements = this.previewDDL(req); }
+    catch (err) { return { success: false, statements: [], error: err instanceof Error ? err.message : String(err) }; }
     if (statements.length === 0) {
-      return { success: true, statements: [] };
+      return { success: false, statements: [], error: '没有可执行的结构变更。' };
     }
 
     try {

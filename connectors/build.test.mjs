@@ -35,6 +35,25 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
         await db.connect();
         const query = await db.executeQuery('SELECT 41 + 1 AS answer');
         assert.deepEqual(query.results[0].rows, [{answer: 42}]);
+        const aliases = await db.executeQuery('SELECT 1 AS id, 2 AS id, 3 AS "id (2)", 4 AS "__proto__"');
+        const result = aliases.results[0];
+        assert.deepEqual(result.columns.map(c => c.name), ['id', 'id (3)', 'id (2)', '__proto__']);
+        assert.deepEqual(Object.values(result.rows[0]), [1, 2, 3, 4]);
+        await db.executeQuery("CREATE TABLE demo (id INTEGER PRIMARY KEY, val TEXT COLLATE NOCASE); INSERT INTO demo VALUES (1, 'A'), (2, NULL)");
+        const change = (original, after) => ({
+          type:'update', primaryKeys:{id:1}, originalValues:{val:original}, changes:{val:after}
+        });
+        const apply = mutations => db.applyMutations({database:'main', table:'demo', mutations});
+        assert.equal(db.capabilities['sql.safe-mutations'], true);
+        assert.equal((await apply([change('A',"B's")])).affectedRows, 1);
+        const failed = await apply([{type:'delete',primaryKeys:{id:2},originalValues:{val:null}}, change("b's",'C')]);
+        assert.equal(failed.success, false);
+        assert.equal(failed.affectedRows, 0);
+        assert.equal((await apply([{type:'delete',primaryKeys:{id:2}}])).success, false);
+        assert.deepEqual((await db.executeQuery('SELECT val FROM demo ORDER BY id')).results[0].rows, [{val:"B's"},{val:null}]);
+        const modify = {table:'demo', database:'main', columns:[{status:'modified', name:'val', originalName:'val', type:'INTEGER', nullable:true, primaryKey:false, defaultValue:null}]};
+        assert.throws(() => db.previewDDL(modify), /重建/);
+        assert.equal((await db.applyDDL(modify)).success, false);
       } finally {
         await db.disconnect();
       }

@@ -1,7 +1,6 @@
 import {
   assertReadOnlySql,
   buildDDLStatements,
-  buildMutationSql,
   buildTlsOptions,
   qualifyTable,
   quoteIdent,
@@ -23,9 +22,12 @@ import {
   type TableMeta,
   type TableStructure,
 } from '../../sdk/driver';
+import { compileBatch, expectOne, failedBatch, namedRow, uniqueLabels } from '../sqlGrid';
 import { Pool, type PoolConfig } from 'pg';
 
 export class PostgresAdapter implements SqlAdapter {
+  readonly capabilities = { 'sql.safe-mutations': true, 'sql.cancel-query': true };
+  private readonly running = new Set<AbortController>();
   readonly kind = 'sql' as const;
   private readonly pools = new Map<string, Pool>();
   private readonly defaultDb: string;
@@ -40,7 +42,7 @@ export class PostgresAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
   }
 
-  private createPoolForDb(database: string): Pool {
+  private createPoolForDb(database: string, control = false): Pool {
     const sslOpts = buildTlsOptions(this.config.ssl);
     const poolCfg: PoolConfig = {
       host: this.effectiveHost,
@@ -49,7 +51,8 @@ export class PostgresAdapter implements SqlAdapter {
       password: this.config.password || '',
       database,
       max: 5,
-      connectionTimeoutMillis: this.config.connectionTimeoutMs || 15000,
+      connectionTimeoutMillis: control ? 3000 : this.config.connectionTimeoutMs || 15000,
+      ...(control ? {query_timeout: 3000, statement_timeout: 3000} : {}),
       ...(sslOpts ? { ssl: sslOpts } : {}),
     };
     return new Pool(poolCfg);
@@ -72,6 +75,7 @@ export class PostgresAdapter implements SqlAdapter {
   }
 
   async disconnect(): Promise<void> {
+    for (const task of this.running) task.abort();
     const closing = Array.from(this.pools.values()).map((p) => p.end().catch(() => {}));
     await Promise.all(closing);
     this.pools.clear();
@@ -171,6 +175,7 @@ export class PostgresAdapter implements SqlAdapter {
                 JOIN information_schema.key_column_usage kcu
                   ON tc.constraint_name = kcu.constraint_name
                  AND tc.table_schema = kcu.table_schema
+                 AND tc.table_name = kcu.table_name
                 WHERE tc.constraint_type = 'PRIMARY KEY'
                   AND tc.table_schema = c.table_schema
                   AND tc.table_name = c.table_name
@@ -217,21 +222,25 @@ export class PostgresAdapter implements SqlAdapter {
     });
 
     const fkRes = await pool.query(
-      `SELECT tc.constraint_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY'
-         AND tc.table_schema = $1
-         AND tc.table_name = $2`,
+      `SELECT fk.conname AS constraint_name, src_col.attname AS column_name, dst.relname AS ref_table,
+              dst_ns.nspname AS ref_schema, dst_col.attname AS ref_col
+       FROM pg_constraint fk
+       JOIN pg_class src ON src.oid = fk.conrelid
+       JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+       JOIN pg_class dst ON dst.oid = fk.confrelid
+       JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+       CROSS JOIN LATERAL generate_subscripts(fk.conkey, 1) AS pos(n)
+       JOIN pg_attribute src_col ON src_col.attrelid = src.oid AND src_col.attnum = fk.conkey[pos.n]
+       JOIN pg_attribute dst_col ON dst_col.attrelid = dst.oid AND dst_col.attnum = fk.confkey[pos.n]
+       WHERE fk.contype = 'f' AND src_ns.nspname = $1 AND src.relname = $2
+       ORDER BY fk.conname, pos.n`,
       [schema, table]
     );
 
     const foreignKeys: ForeignKeyMeta[] = fkRes.rows.map((r) => ({
       name: String(r.constraint_name),
       column: String(r.column_name),
+      referencedSchema: String(r.ref_schema),
       referencedTable: String(r.ref_table),
       referencedColumn: String(r.ref_col),
     }));
@@ -291,52 +300,90 @@ export class PostgresAdapter implements SqlAdapter {
     };
   }
 
-  async executeQuery(sql: string, database?: string): Promise<QueryExecutionResponse> {
+  private async cancelBackend(pid: number, database: string) {
+    if (!Number.isInteger(pid) || pid < 1) throw Error('无法获取当前查询会话。');
+    const control = this.createPoolForDb(database, true);
+    try {
+      const result = await control.query('SELECT pg_cancel_backend($1) AS stopped', [pid]);
+      if (!result.rows[0]?.stopped) throw Error('服务端未确认取消。');
+    } finally { await control.end(); }
+  }
+
+  async executeQuery(sql: string, database?: string, signal?: AbortSignal): Promise<QueryExecutionResponse> {
     const pool = this.getPool(database);
     const statements = splitSqlStatements(sql);
     const results: QueryResultSet[] = [];
     const totalStart = performance.now();
     let hasError = false;
 
-    for (const stmtSql of statements) {
-      const start = performance.now();
-      try {
-        if (this.readOnly) assertReadOnlySql(stmtSql,'postgresql');
-        const res = await pool.query(stmtSql);
-        const durationMs = Math.round(performance.now() - start);
-        const columns = (res.fields || []).map((f) => ({ name: f.name }));
-        if (columns.length > 0) {
-          results.push({
-            sql: stmtSql,
-            columns,
-            rows: res.rows as Record<string, unknown>[],
-            rowCount: res.rows.length,
-            durationMs,
-            message: `${res.rows.length} rows returned`,
-          });
-        } else {
+    const stopped = '已取消查询。已提交的更改不会自动撤销。';
+    if (signal?.aborted) throw Error(stopped);
+    const client = await pool.connect();
+    const task = new AbortController();
+    const abort = () => task.abort();
+    let interrupt: Promise<void> | undefined;
+    let released = false;
+    const close = () => { if (!released) { released = true; client.release(true); } };
+    // Only the leased backend may be interrupted. Keep it out of the pool until cancellation completes.
+    task.signal.addEventListener('abort', () => {
+      const pid = (client as typeof client & {processID: number}).processID;
+      interrupt = this.cancelBackend(pid, database || this.defaultDb).catch(close);
+    }, {once:true});
+    signal?.addEventListener('abort', abort, {once:true});
+    this.running.add(task);
+    try {
+      if (signal?.aborted || this.pools.get(database || this.defaultDb) !== pool) throw Error(stopped);
+      for (const stmtSql of statements) {
+        const start = performance.now();
+        try {
+          if (task.signal.aborted) throw Error(stopped);
+          if (this.readOnly) assertReadOnlySql(stmtSql,'postgresql');
+          const res = await client.query({text: stmtSql, rowMode:'array'});
+          if (task.signal.aborted) throw Error(stopped);
+          const durationMs = Math.round(performance.now() - start);
+          const labels = uniqueLabels(res.fields.map(f => f.name));
+          const columns = labels.map(name => ({ name }));
+          if (columns.length > 0) {
+            results.push({
+              sql: stmtSql,
+              columns,
+              rows: res.rows.map(row => namedRow(labels, row)),
+              rowCount: res.rows.length,
+              durationMs,
+              message: `${res.rows.length} rows returned`,
+            });
+          } else {
+            results.push({
+              sql: stmtSql,
+              columns: [],
+              rows: [],
+              rowCount: 0,
+              affectedRows: res.rowCount ?? 0,
+              durationMs,
+              message: `${res.command || 'Query'} OK (${res.rowCount ?? 0} rows affected)`,
+            });
+          }
+        } catch (err) {
+          hasError = true;
           results.push({
             sql: stmtSql,
             columns: [],
             rows: [],
             rowCount: 0,
-            affectedRows: res.rowCount ?? 0,
-            durationMs,
-            message: `${res.command || 'Query'} OK (${res.rowCount ?? 0} rows affected)`,
+            durationMs: Math.round(performance.now() - start),
+            cancelled: task.signal.aborted,
+            error: task.signal.aborted ? (released ? '已停止等待，请核对服务端执行状态。' : stopped) :
+              err instanceof Error ? err.message : String(err),
           });
+          break;
         }
-      } catch (err) {
-        hasError = true;
-        results.push({
-          sql: stmtSql,
-          columns: [],
-          rows: [],
-          rowCount: 0,
-          durationMs: Math.round(performance.now() - start),
-          error: err instanceof Error ? err.message : String(err),
-        });
-        break;
       }
+    } finally {
+      // Never leak transactions, temp tables or SET state to another tab.
+      signal?.removeEventListener('abort', abort);
+      this.running.delete(task);
+      await interrupt;
+      close();
     }
 
     return {
@@ -356,17 +403,18 @@ export class PostgresAdapter implements SqlAdapter {
       };
     }
     const pool = this.getPool(req.database);
+    let commands;
+    try { commands = compileBatch(req, 'postgresql'); } catch (err) { return failedBatch(err); }
     const client = await pool.connect();
-    const statements = req.mutations.map((m) =>
-      buildMutationSql(m, req.table, 'postgresql', req.database, req.schema || 'public')
-    );
+    const statements: string[] = [];
     let affectedRows = 0;
 
     try {
       await client.query('BEGIN');
-      for (const s of statements) {
-        const res = await client.query(s);
-        affectedRows += res.rowCount ?? 0;
+      for (const [index, command] of commands.entries()) {
+        const res = await client.query(command.sql, command.args);
+        statements.push(command.sql);
+        affectedRows += expectOne(res.rowCount, index);
       }
       await client.query('COMMIT');
       return { success: true, executedStatements: statements, affectedRows };
@@ -379,7 +427,7 @@ export class PostgresAdapter implements SqlAdapter {
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      client.release();
+      client.release(true);
     }
   }
 
