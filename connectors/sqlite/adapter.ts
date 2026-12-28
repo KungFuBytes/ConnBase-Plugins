@@ -25,6 +25,8 @@ import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
 import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
+import { catalogRequest, type SqlCatalogSearch } from '../../drivers/catalogSearch';
+import { sqliteCatalog, visibleObjects } from './catalog';
 import path from 'node:path';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url&inline';
@@ -107,7 +109,7 @@ export class SqliteAdapter implements SqlAdapter {
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows, 'sql.committed-stream': true,
-      ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession }),
+      ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
   }
@@ -398,11 +400,23 @@ export class SqliteAdapter implements SqlAdapter {
     return { version: `SQLite ${version}`, latencyMs: Math.round(performance.now() - start) };
   }
 
+  private get databaseName() {
+    return this.isMemory ? 'memory' : path.basename(this.filePath);
+  }
+
+  private catalogSearch: SqlCatalogSearch = async (input, parent) => {
+    const req = catalogRequest('sqlite', input, this.databaseName);
+    return this.exclusive(parent, async (db, signal) => {
+      this.verifyFileStamp();
+      const result = await sqliteCatalog(db, this.databaseName, req, signal);
+      this.verifyFileStamp();
+      return result;
+    });
+  };
+
   async getSchemaTree(): Promise<DatabaseTree> {
-    const dbName = this.isMemory ? 'memory' : path.basename(this.filePath);
-    const { rows } = this.queryRows(
-      `SELECT name, type FROM main.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`
-    );
+    const dbName = this.databaseName;
+    const { rows } = this.queryRows('SELECT name, type FROM main.sqlite_schema WHERE ' + visibleObjects + ' ORDER BY name');
 
     const tables: TableMeta[] = [];
     const views: TableMeta[] = [];
@@ -410,17 +424,10 @@ export class SqliteAdapter implements SqlAdapter {
     for (const r of rows) {
       const name = String(r.name);
       const type = String(r.type) === 'view' ? 'view' : 'table';
-      let rowCount: number | undefined;
-      try {
-        const cnt = this.queryRows(`SELECT COUNT(*) AS cnt FROM main.${quoteIdent(name, 'sqlite')}`);
-        rowCount = Number(cnt.rows[0]?.cnt ?? 0);
-      } catch {
-        rowCount = undefined;
-      }
       if (type === 'view') {
-        views.push({ name, type: 'view', rowCount });
+        views.push({ name, type });
       } else {
-        tables.push({ name, type: 'table', rowCount });
+        tables.push({ name, type });
       }
     }
 

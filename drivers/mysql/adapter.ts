@@ -31,6 +31,8 @@ import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { mysqlSchemaSession } from './schemaSession';
+import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
+import { mysqlCatalog } from './catalog';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -63,7 +65,7 @@ export class MysqlAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
-      ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession }),
+      ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -138,6 +140,16 @@ export class MysqlAdapter implements SqlAdapter {
     const version = String(rows[0]?.version ?? 'MySQL');
     return { version: `MySQL ${version}`, latencyMs: Math.round(performance.now() - start) };
   }
+
+  private catalogSearch: SqlCatalogSearch = (input, parent) => withCancellation(this.running, parent, async signal => {
+    this.ensurePool();
+    if (!this.controlOptions || this.config.type !== 'mysql') throw Error('当前连接不支持目录查询。');
+    const req = catalogRequest('mysql', input, this.controlOptions.database);
+    if (!this.controlOptions.database && req.action !== 'databases' && SYSTEM_MYSQL_DBS.has(req.database.toLowerCase())) {
+      throw Error('目录查询超出当前连接的数据库范围。');
+    }
+    return mysqlCatalog(req, signal, this.controlOptions);
+  });
 
   async getSchemaTree(): Promise<DatabaseTree> {
     const pool = this.ensurePool();

@@ -1,5 +1,9 @@
 # openGauss 更新记录
 
+## 2.0.10
+
+同步 PostgreSQL 共用驱动。openGauss 的目录浏览方式保持不变。
+
 ## 2.0.9
 
 同步 PostgreSQL 共用驱动。设计器删除索引时限定 Schema 并核对表归属，未开放受限结构部署。

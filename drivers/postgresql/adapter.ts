@@ -29,6 +29,8 @@ import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { lockedSchemaWork, runDesignerDDL, designerStatements } from './schemaSession';
+import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
+import { postgresCatalog } from './catalog';
 import { Client, Pool, types, type PoolConfig } from 'pg';
 
 // JSON null is not SQL NULL. The default JSON/Date parsers also round large
@@ -60,7 +62,7 @@ export class PostgresAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
-      ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession }),
+      ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -226,6 +228,13 @@ export class PostgresAdapter implements SqlAdapter {
     const ver = String(res.rows[0]?.server_version ?? 'PostgreSQL');
     return { version: `PostgreSQL ${ver}`, latencyMs: Math.round(performance.now() - start) };
   }
+
+  private catalogSearch: SqlCatalogSearch = (input, parent) => withCancellation(this.running, parent, async signal => {
+    if (this.config.type !== 'postgresql' || !this.pools.has(this.defaultDb)) throw Error('请先连接 PostgreSQL。');
+    const req = catalogRequest('postgresql', input, this.config.database);
+    const database = req.action === 'databases' ? this.defaultDb : req.database;
+    return postgresCatalog(req, signal, this.connectionOptions(database, true), this.config.database);
+  });
 
   async getSchemaTree(): Promise<DatabaseTree> {
     const mainPool = this.getPool();

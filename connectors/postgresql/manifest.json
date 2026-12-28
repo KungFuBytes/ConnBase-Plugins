@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.postgresql",
-  "version": "2.0.9",
+  "version": "2.0.10",
   "name": "Postgres",
   "description": "连接 PostgreSQL 数据库。",
   "author": "ConnBase",
@@ -26,7 +26,8 @@
           "sql.stream-rows",
           "sql.verified-append",
           "sql.verified-merge",
-          "sql.schema-session"
+          "sql.schema-session",
+          "sql.catalog-search"
         ],
         "defaults": {
           "username": "postgres",

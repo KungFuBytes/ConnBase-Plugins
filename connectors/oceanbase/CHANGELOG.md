@@ -1,5 +1,9 @@
 # OceanBase 更新记录
 
+## 2.0.11
+
+同步 MySQL 共用驱动。OceanBase 的目录浏览方式保持不变。
+
 ## 2.0.10
 
 同步 MySQL 共用驱动。OceanBase 保留现有结构设计功能，未开放受限结构部署。

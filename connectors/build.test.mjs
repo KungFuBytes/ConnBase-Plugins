@@ -36,6 +36,8 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     const canMerge = ['mysql','postgresql','sqlite'].includes(entry.name);
     assert.equal(runtime.profile.capabilities.includes('sql.schema-session'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.schema-session'] === 'function', canMerge);
+    assert.equal(runtime.profile.capabilities.includes('sql.catalog-search'), canMerge);
+    assert.equal(typeof db.capabilities?.['sql.catalog-search'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-merge'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-merge'] === 'function', canMerge);
     if (canMerge) {
@@ -44,6 +46,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       }, '127.0.0.1', runtime.defaultPort, false);
       assert.equal(read.capabilities['sql.verified-merge'], undefined);
       assert.equal(typeof read.capabilities['sql.schema-session'], 'function');
+      assert.equal(typeof read.capabilities['sql.catalog-search'], 'function');
       assert.equal(read.capabilities['sql.committed-stream'] === true, entry.name === 'sqlite');
       assert.equal(typeof db.capabilities['sql.verified-append'], 'function');
       assert.notEqual(db.capabilities['sql.verified-append'], db.capabilities['sql.verified-merge']);
