@@ -1,7 +1,7 @@
 {
   "name": "@connbase/connector-postgresql",
   "private": true,
-  "version": "2.0.8",
+  "version": "2.0.9",
   "dependencies": {
     "@connbase/driver-postgresql": "workspace:*"
   }

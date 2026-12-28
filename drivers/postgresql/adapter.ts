@@ -1,6 +1,5 @@
 import {
   assertReadOnlySql,
-  buildDDLStatements,
   buildTlsOptions,
   qualifyTable,
   quoteIdent,
@@ -28,6 +27,8 @@ import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
+import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
+import { lockedSchemaWork, runDesignerDDL, designerStatements } from './schemaSession';
 import { Client, Pool, types, type PoolConfig } from 'pg';
 
 // JSON null is not SQL NULL. The default JSON/Date parsers also round large
@@ -59,13 +60,14 @@ export class PostgresAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
+      ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
 
-  private async transferSession(database: string, parent: AbortSignal, readOnly: boolean,
+  private async transactionSession(database: string, parent: AbortSignal, readOnly: boolean,
     work: (db: Client, signal: AbortSignal) => Promise<void>) {
     return withCancellation(this.running,parent,async signal => {
       if (!readOnly && this.readOnly) throw Error('只读连接不能写入。');
@@ -80,9 +82,14 @@ export class PostgresAdapter implements SqlAdapter {
         await db.connect();
         signal.throwIfAborted();
         await db.query(readOnly ? 'BEGIN READ ONLY' : 'BEGIN');
-        await work(db,signal);
-        signal.throwIfAborted();
-        if (lost) throw Error('服务端会话已断开。');
+        try {
+          await work(db,signal);
+          signal.throwIfAborted();
+          if (lost) throw Error('服务端会话已断开。');
+        } catch (error) {
+          if (!closing && !lost) await db.query('ROLLBACK').catch(() => {});
+          throw error;
+        }
         signal.removeEventListener('abort',close);
         if (!readOnly) {
           try {
@@ -98,7 +105,13 @@ export class PostgresAdapter implements SqlAdapter {
     });
   }
 
-  private streamRows: SqlRowStream = (req,push,parent) => this.transferSession(req.database,parent,true,async (db,signal) => {
+  private schemaSession: SqlSchemaSession = async (input, work, parent) => {
+    const req = schemaRequest('postgresql', input, this.readOnly);
+    await this.transactionSession(req.database, parent, !req.write,
+      (db, signal) => lockedSchemaWork(db, req, work, signal));
+  };
+
+  private streamRows: SqlRowStream = (req,push,parent) => this.transactionSession(req.database,parent,true,async (db,signal) => {
     assertReadOnlySql(req.sql,'postgresql');
     await db.query('DECLARE cb_source NO SCROLL CURSOR FOR '+req.sql);
     for (;;) {
@@ -110,7 +123,7 @@ export class PostgresAdapter implements SqlAdapter {
     }
   });
 
-  private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.transferSession(req.database,parent,false,async (db,signal) => {
+  private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.transactionSession(req.database,parent,false,async (db,signal) => {
     const target = qualifyTable(req.table,'postgresql',req.database,req.schema);
     await db.query('LOCK TABLE '+target+' IN ROW EXCLUSIVE MODE');
     const hooks=await db.query(
@@ -130,7 +143,7 @@ export class PostgresAdapter implements SqlAdapter {
   private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
     if (this.readOnly || this.config.type !== 'postgresql') throw Error('当前连接不能合并。');
     const req = mergeRequest(input, 'postgresql');
-    await this.transferSession(req.database, parent, req.preview, async (db, signal) => {
+    await this.transactionSession(req.database, parent, req.preview, async (db, signal) => {
       const target = qualifyTable(req.table, 'postgresql', req.database, req.schema);
       if (req.preview) await db.query('SELECT 1 FROM ' + target + ' LIMIT 0');
       else await db.query('LOCK TABLE ' + target + ' IN ROW EXCLUSIVE MODE');
@@ -599,15 +612,7 @@ export class PostgresAdapter implements SqlAdapter {
   }
 
   previewDDL(req: DDLChangeRequest): string[] {
-    return buildDDLStatements({
-      dialect: 'postgresql',
-      database: req.database,
-      schema: req.schema || 'public',
-      table: req.table,
-      isNewTable: req.isNewTable,
-      columns: req.columns,
-      indexes: req.indexes,
-    });
+    return designerStatements(req);
   }
 
   async applyDDL(
@@ -616,26 +621,19 @@ export class PostgresAdapter implements SqlAdapter {
     if (this.readOnly) {
       return { success: false, statements: [], error: 'Connection is in read-only mode.' };
     }
-    const pool = this.getPool(req.database);
-    const client = await pool.connect();
-    const statements = this.previewDDL(req);
-
+    let statements: string[] = [];
     try {
-      await client.query('BEGIN');
-      for (const s of statements) {
-        await client.query(s);
-      }
-      await client.query('COMMIT');
+      const draft = structuredClone(req);
+      statements = this.previewDDL(draft);
+      await this.transactionSession(draft.database, new AbortController().signal, false,
+        (db, signal) => runDesignerDDL(db, draft, statements, signal));
       return { success: true, statements };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
       return {
         success: false,
         statements,
         error: err instanceof Error ? err.message : String(err),
       };
-    } finally {
-      client.release();
     }
   }
 

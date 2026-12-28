@@ -5,12 +5,9 @@ import {
   splitSqlStatements,
   type ApplyMutationsRequest,
   type ApplyMutationsResult,
-  type ColumnMeta,
   type ConnectionConfig,
   type DDLChangeRequest,
   type DatabaseTree,
-  type ForeignKeyMeta,
-  type IndexMeta,
   type QueryExecutionResponse,
   type QueryResultSet,
   type SqlAdapter,
@@ -26,6 +23,8 @@ import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
 import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
+import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
+import { inspectSqlite, verifyIndexOwners } from './schemaSession';
 import path from 'node:path';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url&inline';
@@ -75,6 +74,10 @@ async function writableCopy(original: SqlJsDatabase) {
   if (inTransaction(original)) throw new SqliteSessionError('请先提交或回滚当前 SQL 事务。');
   requireStandalone(original);
   const SQL = await loadSqlJs();
+  return cloneDb(original, SQL);
+}
+
+function cloneDb(original: SqlJsDatabase, SQL: SqlJsStatic) {
   const data = original.export();
   original.run('PRAGMA foreign_keys=ON');
   const db = new SQL.Database(data);
@@ -96,6 +99,7 @@ export class SqliteAdapter implements SqlAdapter {
   private db: SqlJsDatabase | null = null;
   private readonly filePath: string;
   private readonly isMemory: boolean;
+  private readonly instanceId = randomUUID();
   private readonly readOnly: boolean;
 
   constructor(private readonly config: ConnectionConfig) {
@@ -103,6 +107,7 @@ export class SqliteAdapter implements SqlAdapter {
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows, 'sql.committed-stream': true,
+      ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
   }
@@ -173,7 +178,8 @@ export class SqliteAdapter implements SqlAdapter {
         throw Error('SQLite 文件已在外部更改，未覆盖原文件，请重新连接。');
       }
       fs.renameSync(temp,this.filePath);
-      this.fileStamp = this.stamp();
+      try { this.fileStamp = this.stamp(); }
+      catch { throw new SqliteSessionError('提交结果未知，请先核对目标表。'); }
       this.unsavedChanges = false;
     } finally { fs.rmSync(temp,{force:true}); }
   }
@@ -207,6 +213,79 @@ export class SqliteAdapter implements SqlAdapter {
     // A push can wait on network I/O. Recheck even after the last batch, before produce can commit.
     this.verifyFileStamp();
   });
+
+  private checkStructureSession(db: SqlJsDatabase, database: string) {
+    if (database !== 'main' && !(this.isMemory && database === ':memory:') &&
+        database !== (this.isMemory ? 'memory' : path.basename(this.filePath))) {
+      throw new SqliteSessionError('目标数据库不是当前 SQLite 主库。');
+    }
+    this.verifyFileStamp();
+    requireStandalone(db);
+    if (inTransaction(db)) throw new SqliteSessionError('请先提交或回滚当前 SQLite 事务。');
+    if (this.unsavedChanges) throw new SqliteSessionError('SQLite 存在未保存的更改，请先核对文件。');
+  }
+
+  // sql.js export reopens a database. Never export a preview or a no-op, and publish
+  // a modified copy only after all of the caller's verification and file checks pass.
+  private async structureWork(database: string, parent: AbortSignal,
+    work: (current: () => SqlJsDatabase, write: (sql: string) => void, signal: AbortSignal) => Promise<void>) {
+    await this.exclusive(parent, async (original, signal) => {
+      this.checkStructureSession(original, database);
+      const SQL = await loadSqlJs();
+      let db = original;
+      const write = (sql: string) => {
+        signal.throwIfAborted();
+        if (this.readOnly) throw Error('只读连接不能修改表结构。');
+        if (db === original) {
+          this.verifyFileStamp();
+          db = cloneDb(original, SQL);
+          db.run('BEGIN IMMEDIATE');
+        }
+        const statement = db.prepare(sql);
+        try { statement.step(); } finally { statement.free(); }
+      };
+      try {
+        await work(() => db, write, signal);
+        signal.throwIfAborted();
+        this.verifyFileStamp();
+        if (db === original) return;
+        db.run('COMMIT');
+        this.saveToDisk(db);
+        this.db = db;
+        original.close();
+      } finally {
+        if (db !== original && this.db !== db) db.close();
+      }
+    });
+  }
+
+  private schemaSession: SqlSchemaSession = async (input, work, parent) => {
+    const req = schemaRequest('sqlite', input, this.readOnly);
+    await this.structureWork(req.database, parent, async (current, write, signal) => {
+      // Keep identity stable through a successful same-path atomic replacement.
+      // Independent in-memory connections always represent different databases.
+      let storage: string = this.instanceId;
+      if (!this.isMemory) {
+        try { storage = fs.realpathSync.native(this.filePath); }
+        catch { throw Error('无法确认 SQLite 主库文件。'); }
+        if (process.platform === 'win32') storage = storage.toLowerCase();
+      }
+      const inspect = () => {
+        this.verifyFileStamp();
+        return inspectSqlite(current(), req.database, req.table, true, storage);
+      };
+      await withSchemaWork('sqlite', req, work, signal, {
+        inspect: async () => inspect(),
+        execute: async (sql, step) => {
+          const { structure } = inspect();
+          if (step.kind === 'index' && step.columns.some(name => !structure.columns.some(c => c.name === name))) {
+            throw Error('索引列不存在。');
+          }
+          try { write(sql); } catch { throw Error('SQLite 结构变更失败，请核对列、索引和约束。'); }
+        },
+      });
+    });
+  };
 
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.exclusive(parent,async (original,signal) => {
     if (this.readOnly) throw Error('只读连接不能写入。');
@@ -322,7 +401,7 @@ export class SqliteAdapter implements SqlAdapter {
   async getSchemaTree(): Promise<DatabaseTree> {
     const dbName = this.isMemory ? 'memory' : path.basename(this.filePath);
     const { rows } = this.queryRows(
-      `SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`
+      `SELECT name, type FROM main.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`
     );
 
     const tables: TableMeta[] = [];
@@ -333,7 +412,7 @@ export class SqliteAdapter implements SqlAdapter {
       const type = String(r.type) === 'view' ? 'view' : 'table';
       let rowCount: number | undefined;
       try {
-        const cnt = this.queryRows(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(name, 'sqlite')}`);
+        const cnt = this.queryRows(`SELECT COUNT(*) AS cnt FROM main.${quoteIdent(name, 'sqlite')}`);
         rowCount = Number(cnt.rows[0]?.cnt ?? 0);
       } catch {
         rowCount = undefined;
@@ -357,73 +436,14 @@ export class SqliteAdapter implements SqlAdapter {
   }
 
   async getTableStructure(database: string, table: string): Promise<TableStructure> {
-    const qTable = quoteIdent(table, 'sqlite');
-    const colRes = this.queryRows(`PRAGMA table_info(${qTable})`);
-    const columns: ColumnMeta[] = colRes.rows.map((r) => ({
-      name: String(r.name),
-      type: String(r.type || 'TEXT'),
-      nullable: Number(r.notnull) === 0,
-      defaultValue: r.dflt_value === null || r.dflt_value === undefined ? null : String(r.dflt_value),
-      primaryKey: Number(r.pk) > 0,
-      autoIncrement: false,
-    }));
-
-    const ddlRes = this.queryRows(
-      `SELECT sql FROM sqlite_master WHERE name = '${table.replace(/'/g, "''")}'`
-    );
-    const ddl = String(ddlRes.rows[0]?.sql ?? '');
-    if (/AUTOINCREMENT/i.test(ddl)) {
-      const pkCol = columns.find((c) => c.primaryKey);
-      if (pkCol) pkCol.autoIncrement = true;
-    }
-
-    const indexes: IndexMeta[] = [];
-    try {
-      const idxList = this.queryRows(`PRAGMA index_list(${qTable})`);
-      for (const idx of idxList.rows) {
-        const idxName = String(idx.name);
-        const idxInfo = this.queryRows(`PRAGMA index_info(${quoteIdent(idxName, 'sqlite')})`);
-        indexes.push({
-          name: idxName,
-          columns: idxInfo.rows.map((c) => String(c.name)),
-          unique: Number(idx.unique) === 1,
-          primary: String(idx.origin) === 'pk',
-        });
-      }
-    } catch {
-      // Views have no indexes
-    }
-
-    const foreignKeys: ForeignKeyMeta[] = [];
-    try {
-      const fkRes = this.queryRows(`PRAGMA foreign_key_list(${qTable})`);
-      for (const fk of fkRes.rows) {
-        foreignKeys.push({
-          name: `fk_${table}_${fk.from}`,
-          column: String(fk.from),
-          referencedTable: String(fk.table),
-          referencedColumn: String(fk.to),
-          onDelete: String(fk.on_delete ?? ''),
-          onUpdate: String(fk.on_update ?? ''),
-        });
-      }
-    } catch {
-      // Views have no foreign keys
-    }
-
-    return {
-      database,
-      table,
-      columns,
-      indexes,
-      foreignKeys,
-      ddl: ddl ? `${ddl};` : `-- No DDL available for ${table}`,
-    };
+    const db = this.ensureDb();
+    this.verifyFileStamp();
+    return inspectSqlite(db, database, table, false).structure;
   }
 
   async getTableData(req: TableDataRequest): Promise<TableDataResponse> {
     const start = performance.now();
-    const qTable = quoteIdent(req.table, 'sqlite');
+    const qTable = 'main.' + quoteIdent(req.table, 'sqlite');
     const structure = await this.getTableStructure(req.database, req.table);
 
     const whereSql = req.whereClause?.trim() ? ` WHERE ${req.whereClause.trim()}` : '';
@@ -624,11 +644,16 @@ export class SqliteAdapter implements SqlAdapter {
   }
 
   previewDDL(req: DDLChangeRequest): string[] {
+    const db = this.ensureDb();
+    this.verifyFileStamp();
+    if (req.schema !== undefined) throw Error('SQLite 仅支持主库表结构变更。');
+    verifyIndexOwners(db, req.table, (req.indexes ?? []).filter(i => i.status === 'deleted').map(i => i.name));
     if (!req.isNewTable) {
+      inspectSqlite(db, req.database, req.table);
       const modified = req.columns.filter(c => c.status === 'modified');
       if (modified.length) {
-        const info = this.queryRows('PRAGMA table_info(' + quoteIdent(req.table, 'sqlite') + ')');
-        const master = this.queryRows("SELECT sql FROM sqlite_master WHERE type='table' AND name='" + req.table.replace(/'/g, "''") + "'");
+        const info = this.queryRows('PRAGMA main.table_xinfo(' + quoteIdent(req.table, 'sqlite') + ')');
+        const master = this.queryRows("SELECT sql FROM main.sqlite_master WHERE type='table' AND name='" + req.table.replace(/'/g, "''") + "'");
         const auto = /\bAUTOINCREMENT\b/i.test(String(master.rows[0]?.sql ?? ''));
         for (const col of modified) {
           const old = info.rows.find(r => r.name === (col.originalName || col.name));
@@ -648,6 +673,12 @@ export class SqliteAdapter implements SqlAdapter {
       isNewTable: req.isNewTable,
       columns: req.columns,
       indexes: req.indexes,
+    }).map(sql => {
+      // The pinned SDK does not qualify SQLite names. Qualify the DDL object,
+      // including the index name (and never the table after ON) for CREATE INDEX.
+      const prefix = /^(CREATE TABLE |ALTER TABLE |CREATE (?:UNIQUE )?INDEX |DROP INDEX IF EXISTS )/;
+      if (!prefix.test(sql) || splitSqlStatements(sql).length !== 1) throw Error('无效的 SQLite 结构语句。');
+      return sql.replace(prefix, '$1main.');
     });
   }
 
@@ -657,7 +688,6 @@ export class SqliteAdapter implements SqlAdapter {
     if (this.readOnly) {
       return { success: false, statements: [], error: 'Connection is in read-only mode.' };
     }
-    const db = this.ensureDb();
     let statements;
     try { statements = this.previewDDL(req); }
     catch (err) { return { success: false, statements: [], error: err instanceof Error ? err.message : String(err) }; }
@@ -666,16 +696,15 @@ export class SqliteAdapter implements SqlAdapter {
     }
 
     try {
-      writeTransaction(db, () => {
-        for (const s of statements) db.run(s);
+      await this.structureWork(req.database, new AbortController().signal, async (_current, write) => {
+        for (const s of statements) write(s);
       });
-      this.saveToDisk();
       return { success: true, statements };
     } catch (err) {
       return {
         success: false,
         statements,
-        error: err instanceof Error ? err.message : String(err),
+        error: err instanceof SqliteSessionError ? err.message : 'SQLite 结构变更未保存，请核对目标表和文件。',
       };
     }
   }

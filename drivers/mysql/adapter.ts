@@ -29,6 +29,8 @@ import { createConnection } from 'mysql2';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
+import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
+import { mysqlSchemaSession } from './schemaSession';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -61,6 +63,7 @@ export class MysqlAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
+      ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -320,6 +323,14 @@ export class MysqlAdapter implements SqlAdapter {
       db.destroy();
     }
   });
+
+  private schemaSession: SqlSchemaSession = async (input, work, parent) => {
+    const req = schemaRequest('mysql', input, this.readOnly);
+    this.ensurePool();
+    if (this.config.type !== 'mysql' || !this.controlOptions) throw Error('当前连接不支持结构部署。');
+    const options = this.controlOptions;
+    await withCancellation(this.running, parent, signal => mysqlSchemaSession(options, req, work, signal));
+  };
 
   private appendRows: SqlVerifiedAppend = (req, produce, parent) =>
     this.transferTarget(req, produce, parent);
