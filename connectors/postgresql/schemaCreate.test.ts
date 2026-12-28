@@ -9,28 +9,38 @@ const pg = createRequire(new URL('../../drivers/postgresql/adapter.ts', import.m
 const scope = { database: 'sandbox', schema: 'audit', table: 'items' };
 const definition: CreateDefinition = {
   columns: [
-    { name: 'tenant', type: 'integer', nullable: false },
-    { name: 'sku', type: 'text', nullable: false },
-    { name: 'amount', type: 'numeric(12,2)', nullable: true },
+    { name: 'tenant', type: 'integer', nullable: false, defaultValue: null },
+    { name: 'sku', type: 'text', nullable: false, defaultValue: null },
+    { name: 'amount', type: 'numeric(12,2)', nullable: true, defaultValue: null },
   ],
-  primaryKey: ['sku','tenant'], indexes: [],
+  primaryKey: ['sku','tenant'], indexes: [], uniqueConstraints: [],
 };
 const indexed: CreateDefinition = { ...definition, indexes: [
-  { name: 'BySku', columns: ['sku','amount'] },
-  { name: 'by_amount', columns: ['amount','tenant'] },
+  { name: 'BySku', columns: ['sku','amount'], unique: false },
+  { name: 'by_amount', columns: ['amount','tenant'], unique: false },
 ] };
 const indexSql = [
   'CREATE INDEX "BySku" ON "audit"."items" ("sku", "amount")',
   'CREATE INDEX "by_amount" ON "audit"."items" ("amount", "tenant")',
 ];
+const uniqueDefinition: CreateDefinition = {
+  ...definition,
+  uniqueConstraints: [{ name: 'SkuOnce', columns: ['sku'] }, { name: 'per_tenant', columns: ['tenant','amount'] }],
+  indexes: [
+    { name: 'BySku', columns: ['sku','amount'], unique: true },
+    indexed.indexes[1],
+  ],
+};
+const uniqueSql = 'CREATE UNIQUE INDEX "BySku" ON "audit"."items" ("sku", "amount")';
 
 function fixture(readOnly = false) {
   const db = new PostgresAdapter({ type: 'postgresql', database: scope.database, readOnly } as ConnectionConfig, '127.0.0.1', 0);
   const controller = new AbortController();
   const state = { occupied: false, namespace: 20, noKey: false, special: false, extraIndex: false,
-    ordinary: [] as CreateDefinition['indexes'],
+    columns: definition.columns, defaults: new Map<string,string>(),
+    ordinary: [] as CreateDefinition['indexes'], backed: [] as string[],
     taken: '', indexTrigger: false, indexError: '', reverseColumns: false, notedIndex: false, unique: false,
-    cancelAfterIndex: false, extensionIndex: false,
+    cancelAfterIndex: false, extensionIndex: false, nullsNotDistinct: false, deferrable: false,
     failCommit: false, changeAfterCreate: false, nonempty: false, wrongType: false, nativeError: false };
   const seen: string[] = [];
   const connected = vi.spyOn(pg.Client.prototype, 'connect').mockResolvedValue(undefined);
@@ -51,8 +61,8 @@ function fixture(readOnly = false) {
       state.occupied = true;
       return { command: 'CREATE' };
     }
-    if (text.startsWith('CREATE INDEX')) {
-      const index = indexed.indexes[indexSql.indexOf(text)];
+    if (text.startsWith('CREATE INDEX') || text.startsWith('CREATE UNIQUE INDEX')) {
+      const index = text === uniqueSql ? uniqueDefinition.indexes[0] : indexed.indexes[indexSql.indexOf(text)];
       if (!index || index.name === state.indexError) throw Error('private index SQL and role');
       state.ordinary.unshift(index);
       if (state.cancelAfterIndex) controller.abort();
@@ -61,18 +71,22 @@ function fixture(readOnly = false) {
     if (text.includes('FROM pg_catalog.pg_class t')) {
       const dependency = state.extensionIndex &&
         /FROM pg_depend [^)]*objid=idx\.oid[^)]*pg_extension[^)]*deptype IN \('e','x'\)/.test(text);
-      return { rows: state.special || dependency ? [] : [{ oid: 30 }] };
+      const unsupported = state.special || dependency ||
+        (state.deferrable && text.includes('c.condeferrable')) ||
+        (state.nullsNotDistinct && text.includes("to_jsonb(i)->>'indnullsnotdistinct'"));
+      return { rows: unsupported ? [] : [{ oid: 30, unique_constraints: state.backed }] };
     }
     if (text.includes('FROM pg_class t')) return { rows: [{ dbid: 2, namespace: state.namespace, oid: 30 }] };
-    if (text.includes('FROM pg_attribute a JOIN pg_type')) return { rows: definition.columns.map(c => ({
-      attname: c.name, type: state.wrongType && c.name === 'amount' ? 'text' : c.type, pk: !state.noKey && !c.nullable,
-      def: null, attnotnull: !c.nullable, comment: null,
+    if (text.includes('FROM pg_attribute a JOIN pg_type')) return { rows: state.columns.map(c => ({
+      attname: c.name, type: state.wrongType && c.name === 'amount' ? 'text' : c.type,
+      pk: !state.noKey && definition.primaryKey.includes(c.name),
+      def: state.defaults.get(c.name) ?? null, attnotnull: !c.nullable, comment: null,
     })) };
     if (text.includes('FROM pg_index i JOIN')) return { rows: [
-      ...state.ordinary.map(({name, columns}) => ({
-        relname: name, indisprimary: false, indisunique: state.unique,
+      ...state.ordinary.map(({name, columns, unique}) => ({
+        relname: name, indisprimary: false, indisunique: unique || state.unique,
         names: state.reverseColumns ? [...columns].reverse() : columns,
-        plain: true, comment: state.notedIndex ? 'metadata' : null,
+        plain: !unique && !state.unique, comment: state.notedIndex ? 'metadata' : null,
       })),
       ...(state.noKey ? [] : [{ relname: 'items_pkey', indisprimary: true, indisunique: true, names: ['sku','tenant'] }]),
       ...(state.extraIndex ? [{ relname: 'extra', indisprimary: false, indisunique: false, names: ['amount'] }] : []),
@@ -96,6 +110,57 @@ function fixture(readOnly = false) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('PostgreSQL missing-table creation', () => {
+  it('decodes only typed constant defaults and replays apostrophes and backslashes literally', async () => {
+    const f = fixture();
+    const defaults: CreateDefinition = { ...definition, columns: [
+      { ...definition.columns[0], defaultValue: { kind: 'number', value: '-1' } },
+      { ...definition.columns[1], defaultValue: { kind: 'text', value: "中\\'文" } },
+      { ...definition.columns[2], defaultValue: { kind: 'number', value: '-0.10' } },
+      { name: 'stock', type: 'smallint', nullable: true, defaultValue: { kind: 'number', value: '2' } },
+      { name: 'units', type: 'bigint', nullable: true, defaultValue: { kind: 'number', value: '9223372036854775807' } },
+      { name: 'tax', type: 'numeric', nullable: true, defaultValue: { kind: 'number', value: '2.50' } },
+      { name: 'title', type: 'character varying(20)', nullable: true, defaultValue: { kind: 'text', value: '' } },
+      { name: 'tag', type: 'character varying', nullable: true, defaultValue: { kind: 'text', value: '字' } },
+      { name: 'enabled', type: 'boolean', nullable: false, defaultValue: { kind: 'boolean', value: 'false' } },
+    ] };
+    f.state.columns = defaults.columns;
+    f.state.defaults = new Map([
+      ['tenant', "'-1'::integer"], ['sku', "'中\\''文'::text"], ['amount', "'-0.10'::numeric"],
+      ['stock', '2'], ['units', "'9223372036854775807'::bigint"], ['tax', '2.50'],
+      ['title', "''::character varying"], ['tag', "'字'::character varying"], ['enabled', 'false'],
+    ]);
+    expect(await f.source()).toMatchObject({ definition: defaults });
+    const plan = await f.plan(defaults);
+    expect(plan.sql).toContain(`"tenant" integer NOT NULL DEFAULT -1, "sku" text NOT NULL DEFAULT '中\\''文'`);
+    expect(plan.sql).toContain('"enabled" boolean NOT NULL DEFAULT FALSE');
+    expect(await f.run(plan, f.signal)).toMatchObject({ kind: 'created', definition: defaults });
+    const transaction = f.seen.slice(f.seen.lastIndexOf('BEGIN'));
+    expect(transaction.slice(0, transaction.indexOf(plan.sql))).toContain('SET LOCAL standard_conforming_strings = on');
+    expect(transaction.slice(0, transaction.indexOf(plan.sql))).toContain("SET LOCAL client_encoding = 'UTF8'");
+  });
+
+  it('refuses executable, unrepresentable and lossy defaults before issuing a target statement', async () => {
+    const f = fixture();
+    for (const [column, expression] of [
+      ['tenant', '(1 + 2)'], ['tenant', "'9223372036854775807'::bigint"], ['tenant', '1.5'],
+      ['amount', '0.001'], ['amount', '1e9'], ['amount', "'NaN'::numeric"], ['amount', '(1)::numeric(4,2)'],
+      ['sku', "now()::text"], ['sku', "'a'::text || 'b'::text"], ['sku', "'x\nx'::text"],
+      ['sku', "'a'::text; SELECT 'b'::text"], ['sku', "'a'::text COLLATE \"C\""],
+    ]) {
+      f.state.defaults = new Map([[column, expression]]);
+      await expect(f.source()).rejects.toThrow(/PostgreSQL/);
+    }
+    expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
+  });
+
+  it('rejects default drift even if both values are independently supported', async () => {
+    const f = fixture();
+    const plan = await f.plan();
+    f.state.defaults.set('tenant', '5');
+    await expect(f.run(plan, f.signal)).rejects.toThrow(/PostgreSQL/);
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
   it('uses locked source inspection with original PK order and identical schema-session identity', async () => {
     for (const type of ['kingbase','opengauss']) {
       const db = new PostgresAdapter({ type } as ConnectionConfig, '127.0.0.1', 0);
@@ -127,6 +192,31 @@ describe('PostgreSQL missing-table creation', () => {
     expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
   });
 
+  it('distinguishes constraint indexes from standalone unique indexes without extending ALTER', async () => {
+    const f = fixture();
+    const owned = uniqueDefinition.uniqueConstraints.map(c => ({ name: c.name!, columns: c.columns, unique: true })).reverse();
+    f.state.backed = owned.map(i => i.name);
+    f.state.ordinary = [...owned, ...uniqueDefinition.indexes].reverse();
+    expect(await f.source()).toMatchObject({ definition: uniqueDefinition });
+    const inspect = f.db.capabilities['sql.schema-session'] as SqlSchemaSession;
+    await inspect({ ...scope, write: false }, async s => {
+      expect((await s.inspect()).addableIndexes).toEqual(['by_amount']);
+    }, f.signal);
+    const plan = await f.plan(uniqueDefinition);
+    expect(plan.sql).toContain('PRIMARY KEY ("sku", "tenant"), CONSTRAINT "SkuOnce" UNIQUE ("sku"), ' +
+      'CONSTRAINT "per_tenant" UNIQUE ("tenant", "amount")');
+    expect(plan.indexSql).toEqual([uniqueSql, indexSql[1]]);
+    f.state.ordinary = owned;
+    f.state.taken = 'per_tenant';
+    await expect(f.plan(uniqueDefinition)).rejects.toThrow();
+    await expect(f.run(plan, f.signal)).rejects.toThrow();
+    expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
+    f.state.taken = '';
+    expect(await f.run(plan, f.signal)).toMatchObject({ kind: 'created', definition: uniqueDefinition });
+    expect(f.seen.filter(s => s.startsWith('CREATE '))).toEqual([plan.sql, ...plan.indexSql]);
+    expect(f.seen.at(-1)).toBe('COMMIT');
+  });
+
   it('rejects non-reproducible source features, uncertified indexes and wrong database', async () => {
     const f = fixture();
     await expect(f.run({ ...scope, database: 'other', action: 'source' }, f.signal)).rejects.toThrow();
@@ -137,6 +227,33 @@ describe('PostgreSQL missing-table creation', () => {
     f.state.extraIndex = true;
     await expect(f.source()).rejects.toThrow();
     expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('refuses ambiguous ownership, deferred constraints and NULLS NOT DISTINCT semantics', async () => {
+    const f = fixture(true);
+    f.state.ordinary = uniqueDefinition.indexes;
+    for (const names of [['missing'], ['by_amount'], ['BySku', 'BySku']]) {
+      f.state.backed = names;
+      await expect(f.source()).rejects.toThrow();
+    }
+    f.state.backed = ['BySku'];
+    f.state.deferrable = true;
+    await expect(f.source()).rejects.toThrow();
+    f.state.deferrable = false;
+    f.state.nullsNotDistinct = true;
+    await expect(f.source()).rejects.toThrow();
+    f.state.backed = [];
+    await expect(f.source()).rejects.toThrow();
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
+  it('rolls back if a named constraint was read back as a standalone unique index', async () => {
+    const f = fixture();
+    const plan = await f.plan({ ...definition, uniqueConstraints: [{ name: 'once', columns: ['sku'] }] });
+    f.state.ordinary = [{ name: 'once', columns: ['sku'], unique: true }];
+    await expect(f.run(plan, f.signal)).rejects.toThrow(/PostgreSQL/);
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+    expect(f.seen).not.toContain('COMMIT');
   });
 
   it('rejects an otherwise ordinary index owned by or dependent on an extension', async () => {
@@ -186,17 +303,26 @@ describe('PostgreSQL missing-table creation', () => {
     const f = fixture();
     const { columns, primaryKey } = definition;
     await expect(f.plan({ columns, primaryKey } as CreateDefinition)).rejects.toThrow();
+    const { uniqueConstraints: _, ...oldDefinition } = definition;
+    await expect(f.plan(oldDefinition as CreateDefinition)).rejects.toThrow();
+    const oldColumns = columns.map(({name,type,nullable}) => ({name,type,nullable}));
+    await expect(f.plan({ ...definition, columns: oldColumns } as CreateDefinition)).rejects.toThrow();
+    for (const uniqueConstraints of [
+      [{ name: null, columns: ['sku'] }], [{ name: 'items_pkey', columns: ['sku'] }],
+      [{ name: 'BySku', columns: ['amount'] }], [{ name: 'dup', columns: primaryKey }],
+      [...uniqueDefinition.uniqueConstraints].reverse(),
+    ]) await expect(f.plan({ ...indexed, uniqueConstraints })).rejects.toThrow();
     for (const indexes of [
       [...indexed.indexes].reverse(), [...indexed.indexes, indexed.indexes[1]],
-      [{ name: 'items_pkey', columns: ['sku'] }], [{ name: 'items', columns: ['amount'] }],
-      [{ name: 'bad', columns: ['unknown'] }], [{ name: 'bad', columns: ['sku', 'sku'] }],
-      [{ name: 'partial', columns: ['sku'], where: 'amount > 0' }],
-      [{ name: 'extra', columns: ['sku'], include: ['tenant'] }],
-      [{ name: 'special', columns: ['sku'], unique: true }],
-      [{ name: 'desc', columns: ['sku DESC'] }], [{ name: 'expression', columns: ['lower(sku)'] }],
-    ]) await expect(f.plan({ ...definition, indexes })).rejects.toThrow();
+      [{ name: 'items_pkey', columns: ['sku'], unique: false }], [{ name: 'items', columns: ['amount'], unique: false }],
+      [{ name: 'bad', columns: ['unknown'], unique: true }], [{ name: 'bad', columns: ['sku', 'sku'], unique: true }],
+      [{ name: 'partial', columns: ['sku'], unique: true, where: 'amount > 0' }],
+      [{ name: 'extra', columns: ['sku'], unique: false, include: ['tenant'] }],
+      [{ name: 'old', columns: ['sku'] }],
+      [{ name: 'desc', columns: ['sku DESC'], unique: false }], [{ name: 'expression', columns: ['lower(sku)'], unique: true }],
+    ]) await expect(f.plan({ ...definition, indexes } as CreateDefinition)).rejects.toThrow();
     expect(f.connected).not.toHaveBeenCalled();
-    const { indexSql: _, ...legacy } = await f.plan();
+    const { indexSql: _index, ...legacy } = await f.plan();
     await expect(f.run(legacy as never, f.signal)).rejects.toThrow();
     expect(f.seen.some(s => s.startsWith('CREATE '))).toBe(false);
   });

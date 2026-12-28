@@ -1,7 +1,7 @@
 {
   "name": "@connbase/connector-mysql",
   "private": true,
-  "version": "2.1.15",
+  "version": "2.1.16",
   "dependencies": {
     "@connbase/driver-mysql": "workspace:*"
   }

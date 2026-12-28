@@ -12,6 +12,12 @@ function rows(db: Database, sql: string, args: string[] = []) {
 }
 
 export function inspectSqlite(db: Database, database: string, table: string, baseOnly = true, storage = database): SchemaInspection {
+  return inspectSqliteDetails(db, database, table, baseOnly, storage).inspection;
+}
+
+// CREATE also needs the physical index origin and sort semantics. Keep these
+// local to the connector, outside the shared ALTER inspection contract.
+export function inspectSqliteDetails(db: Database, database: string, table: string, baseOnly: boolean, storage: string) {
   const name = quoteIdent(table, 'sqlite');
   const catalog = rows(db, 'SELECT type,name,tbl_name,rootpage,sql FROM main.sqlite_schema ' +
     'WHERE tbl_name=? COLLATE NOCASE ORDER BY type,name', [table]);
@@ -37,7 +43,7 @@ export function inspectSqlite(db: Database, database: string, table: string, bas
   const restricted = new Set(foreignKeys.map(f => f.column.toLowerCase()));
   const addableIndexes: string[] = [];
   const metadata: unknown[] = [];
-  const indexes = rows(db, 'PRAGMA main.index_list(' + name + ')')
+  const keys = rows(db, 'PRAGMA main.index_list(' + name + ')')
     .sort((a,b) => String(a.name) < String(b.name) ? -1 : 1)
     .map(index => {
       const key = String(index.name);
@@ -47,15 +53,15 @@ export function inspectSqlite(db: Database, database: string, table: string, bas
       const names = ordered.map(p => p.name === null ? '' : String(p.name));
       const unique = Number(index.unique) === 1;
       const primary = index.origin === 'pk';
-      const simple = !unique && index.origin === 'c' && Number(index.partial) === 0 &&
-        schemaName('sqlite',key) && names.length <= 32 && new Set(names).size === names.length &&
-        ordered.every((p,i) => Number(p.cid) >= 0 && Number(p.desc) === 0 && p.coll === 'BINARY' &&
-          schemaName('sqlite',names[i]) && raw.some(c => c.name === names[i] && Number(c.hidden) === 0));
-      if (simple) addableIndexes.push(key);
+      const simple = Number(index.partial) === 0 && names.length <= 32 && new Set(names).size === names.length &&
+        ordered.every((p,i) => Number(p.seqno) === i && Number(p.cid) >= 0 && Number(p.desc) === 0 && p.coll === 'BINARY' &&
+          schemaName('sqlite',names[i]) && raw.some(c => c.cid === p.cid && c.name === names[i] && Number(c.hidden) === 0));
+      if (simple && !unique && index.origin === 'c' && schemaName('sqlite',key)) addableIndexes.push(key);
       else for (const n of names) restricted.add(n.toLowerCase());
-      metadata.push([key, index.origin, index.partial, unique, parts]);
-      return { name: key, columns: names, primary, unique };
+      metadata.push([key, index.seq, index.origin, index.partial, unique, parts]);
+      return { seq: index.seq, origin: index.origin, simple, index: { name: key, columns: names, primary, unique } };
     });
+  const indexes = keys.map(key => key.index);
   const addableColumns = columns.filter((c,i) => c.nullable && !c.primaryKey && c.defaultValue === null &&
     Number(raw[i].hidden) === 0 && schemaName('sqlite',c.name) && schemaType('sqlite',c.type) &&
     !restricted.has(c.name.toLowerCase()) && !/\b(?:CHECK|COLLATE)\b/i.test(ddl) &&
@@ -64,8 +70,9 @@ export function inspectSqlite(db: Database, database: string, table: string, bas
   // rootpage can be reused after DROP. The host binds a live session and we check the file
   // separately; including the whole-file stamp would invalidate unrelated steps in the same DB.
   const identity = schemaDigest('sqlite', storage, table, entry.rootpage);
-  return { structure, identity, revision: schemaDigest(identity, info, catalog, raw, foreign, metadata),
+  const inspection: SchemaInspection = { structure, identity, revision: schemaDigest(identity, info, catalog, raw, foreign, metadata),
     addableColumns, addableIndexes };
+  return { inspection, keys, rawDdl: ddl };
 }
 
 export function verifyIndexOwners(db: Database, table: string, indexes: string[]) {

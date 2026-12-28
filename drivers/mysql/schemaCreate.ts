@@ -2,7 +2,7 @@ import {isDeepStrictEqual} from 'node:util';
 import mysql,{type Connection,type ConnectionOptions,type ResultSetHeader,type RowDataPacket} from 'mysql2/promise';
 import {qualifyTable,quoteIdent} from '../../sdk/driver';
 import {schemaDigest} from '../schemaSession';
-import {createStatements,type CreateDefinition,type CreateRequest,type CreateResult} from '../schemaCreate';
+import {createStatements,type CreateDefault,type CreateDefinition,type CreateRequest,type CreateResult} from '../schemaCreate';
 
 const unavailable='无法核实 MySQL 对象、权限或完整建表定义。';
 const unknown='提交结果未知，请先核对目标表，勿重复创建。';
@@ -53,9 +53,15 @@ function inlineKeys(req:CreateRequest,definition:CreateDefinition) {
   const statements=createStatements('mysql',req,definition);
   const {indexes,primaryKey,columns}=definition;
   const keys=new Set([...primaryKey,...indexes.flatMap(i=>i.columns)]);
-  requireValid(statements.indexSql.length===0 &&
-    new Set(indexes.map(i=>JSON.stringify(i.columns))).size===indexes.length &&
+  requireValid(statements.indexSql.length===0 && definition.uniqueConstraints.length===0 &&
+    new Set(indexes.map(i=>JSON.stringify([i.unique,i.columns]))).size===indexes.length &&
     !columns.some(c=>keys.has(c.name) && /^(?:text|blob|json)$/i.test(c.type)));
+  for (const {defaultValue} of columns) {
+    // MySQL normalizes negative zero. Its catalog can replace non-BMP defaults
+    // with '?' even when SHOW CREATE retains the original bytes in hex.
+    if (defaultValue?.kind==='number') requireValid(!/^-0(?:\.0+)?$/.test(defaultValue.value));
+    if (defaultValue?.kind==='text') requireValid(!/[\ud800-\udfff]/.test(defaultValue.value));
+  }
   return statements;
 }
 
@@ -68,6 +74,16 @@ async function missing(db:Connection,req:Exclude<CreateRequest,{action:'source'}
     'WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? LIMIT 1',[database,table])).length);
   const {sql,indexSql}=inlineKeys(req,definition);
   return {kind:'missing' as const,identity:schemaDigest('missing','mysql',ns,database,table,sql,indexSql),sql,indexSql};
+}
+
+function catalogDefault(type:string,value:unknown):CreateDefault|null {
+  if (value===null) return null;
+  // Never coerce a BIGINT or DECIMAL through a JavaScript number. The shared
+  // statement generator then verifies the literal against the exact column type.
+  requireValid(typeof value==='string');
+  if (/^(?:var)?char\(/i.test(type)) return {kind:'text',value};
+  requireValid(/^(?:(?:tinyint|smallint|mediumint|int|bigint)(?: unsigned)?|decimal\(\d+,\d+\))$/i.test(type));
+  return {kind:'number',value};
 }
 
 async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
@@ -91,42 +107,63 @@ async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
     'CHARACTER_SET_NAME,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS '+
     'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION',args);
   const columns=raw.map(c=>{
-    requireValid(c.COLUMN_DEFAULT===null && c.EXTRA==='' && !c.COLUMN_COMMENT && !c.GENERATION_EXPRESSION &&
+    requireValid(c.EXTRA==='' && !c.COLUMN_COMMENT && !c.GENERATION_EXPRESSION &&
+      (c.IS_NULLABLE==='YES'||c.IS_NULLABLE==='NO') &&
       (c.CHARACTER_SET_NAME===null || (c.CHARACTER_SET_NAME===mysql.charset && c.COLLATION_NAME===mysql.collation)));
-    return {name:String(c.COLUMN_NAME),type:String(c.COLUMN_TYPE),nullable:c.IS_NULLABLE==='YES'};
+    const type=String(c.COLUMN_TYPE);
+    return {name:String(c.COLUMN_NAME),type,nullable:c.IS_NULLABLE==='YES',defaultValue:catalogDefault(type,c.COLUMN_DEFAULT)};
   });
   const keys=await read(db,'SELECT INDEX_NAME,COLUMN_NAME,SEQ_IN_INDEX,NON_UNIQUE,COLLATION,SUB_PART,INDEX_TYPE,'+
     'IS_VISIBLE,EXPRESSION,COMMENT,INDEX_COMMENT FROM information_schema.STATISTICS '+
     'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX',args);
-  const groups=new Map<string,string[]>();
+  const groups=new Map<string,CreateDefinition['indexes'][number]>();
   for (const k of keys) {
     const name=k.INDEX_NAME;
-    const fields=groups.get(name)??[];
+    const unique=String(k.NON_UNIQUE)==='0';
+    const index:CreateDefinition['indexes'][number]=groups.get(name)??{name,unique,columns:[]};
     requireValid(typeof name==='string' && typeof k.COLUMN_NAME==='string' &&
-      String(k.SEQ_IN_INDEX)===String(fields.length+1) && String(k.NON_UNIQUE)===(name==='PRIMARY'?'0':'1') &&
+      String(k.SEQ_IN_INDEX)===String(index.columns.length+1) && index.unique===unique &&
+      (unique || (name!=='PRIMARY' && String(k.NON_UNIQUE)==='1')) &&
       k.COLLATION==='A' && k.SUB_PART===null && k.INDEX_TYPE==='BTREE' && k.IS_VISIBLE==='YES' &&
       k.EXPRESSION===null && k.COMMENT==='' && k.INDEX_COMMENT==='');
-    fields.push(k.COLUMN_NAME);
-    groups.set(name,fields);
+    index.columns.push(k.COLUMN_NAME);
+    groups.set(name,index);
   }
-  const primaryKey=groups.get('PRIMARY')??[];
+  const primaryKey=groups.get('PRIMARY')?.columns??[];
   groups.delete('PRIMARY');
-  const indexes=[...groups.keys()].sort().map(name=>({name,columns:groups.get(name)!}));
-  const definition:CreateDefinition={columns,primaryKey,indexes,mysql};
-  const statements=inlineKeys(req,definition);
   requireValid(!(await read(db,'SELECT 1 FROM information_schema.TRIGGERS '+
     'WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',args)).length);
   // Only accept DDL reproduced exactly from the proven metadata. Never execute SHOW CREATE text.
-  const parts=columns.map(c=>q(c.name)+' '+c.type+(c.nullable?
-    (/^(?:text|blob|json)$/i.test(c.type)?'':' DEFAULT NULL'):' NOT NULL'));
-  if (primaryKey.length) parts.push('PRIMARY KEY ('+primaryKey.map(q).join(',')+')');
   const [ddl]=await db.query<RowDataPacket[]>('SHOW CREATE TABLE '+qualified);
   const actual=ddl[0]?.['Create Table'];
   requireValid(typeof actual==='string');
-  // SHOW CREATE preserves the server's key order, independently of STATISTICS and the wire format.
-  const ordered=indexes.map(i=>'KEY '+q(i.name)+' ('+i.columns.map(q).join(',')+')');
-  ordered.sort((a,b)=>actual.indexOf(a)-actual.indexOf(b));
-  const expected='CREATE TABLE '+q(table)+' (\n  '+[...parts,...ordered].join(',\n  ')+'\n) ENGINE=InnoDB DEFAULT CHARSET='+mysql.charset;
+  // Preserve every UNIQUE key's relative order from SHOW CREATE. Even with a
+  // primary key, changing the first conflict can redirect ON DUPLICATE KEY UPDATE.
+  const ordered=[...groups.values()].map(index=>{
+    const clause=(index.unique?'UNIQUE KEY ':'KEY ')+q(index.name)+' ('+index.columns.map(q).join(',')+')';
+    const position=actual.indexOf('\n  '+clause);
+    requireValid(position>=0);
+    return {index,clause,position};
+  }).sort((a,b)=>a.position-b.position);
+  const unique=ordered.filter(item=>item.index.unique).map(item=>item.index);
+  const ordinary=[...groups.values()].filter(index=>!index.unique)
+    .sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  const indexes=[...unique,...ordinary];
+  const definition:CreateDefinition={columns,primaryKey,indexes,uniqueConstraints:[],mysql};
+  const statements=inlineKeys(req,definition);
+  const lines=actual.split('\n');
+  const parts=columns.map((c,i)=>{
+    const head=q(c.name)+' '+c.type;
+    // SHOW CREATE can repeat the verified table collation on character columns.
+    const collate=' COLLATE '+mysql.collation;
+    const repeated=raw[i].CHARACTER_SET_NAME===mysql.charset && lines[i+1]?.startsWith('  '+head+collate);
+    const suffix=c.defaultValue!==null?" DEFAULT '"+c.defaultValue.value.replaceAll("'","''")+"'":
+      c.nullable&&!/^(?:text|blob|json)$/i.test(c.type)?' DEFAULT NULL':'';
+    return head+(repeated?collate:'')+(c.nullable?'':' NOT NULL')+suffix;
+  });
+  if (primaryKey.length) parts.push('PRIMARY KEY ('+primaryKey.map(q).join(',')+')');
+  parts.push(...ordered.map(i=>i.clause));
+  const expected='CREATE TABLE '+q(table)+' (\n  '+parts.join(',\n  ')+'\n) ENGINE=InnoDB DEFAULT CHARSET='+mysql.charset;
   requireValid(actual===expected || actual===expected+' COLLATE='+mysql.collation);
   const identity=schemaDigest('mysql',info.server_id,database,table);
   const revision=schemaDigest(identity,definition,actual,statements);

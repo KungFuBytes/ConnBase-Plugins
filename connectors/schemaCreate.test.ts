@@ -2,8 +2,8 @@ import {expect,it} from 'vitest';
 import {createRequest,createStatements} from '../drivers/schemaCreate';
 
 const target={database:'shop',table:'stock'};
-const definition={columns:[{name:'sku',type:'TEXT',nullable:false},{name:'store',type:'INTEGER',nullable:false}],
-  primaryKey:['store','sku'],indexes:[]};
+const definition={columns:[{name:'sku',type:'TEXT',nullable:false,defaultValue:null},{name:'store',type:'INTEGER',nullable:false,defaultValue:null}],
+  primaryKey:['store','sku'],indexes:[],uniqueConstraints:[]};
 const expected='a'.repeat(64);
 const sql='CREATE TABLE main."stock" ("sku" TEXT NOT NULL, "store" INTEGER NOT NULL, PRIMARY KEY ("store", "sku"))';
 const create={...target,action:'create' as const,definition,sql,indexSql:[],expected};
@@ -28,7 +28,7 @@ it('rejects incomplete or ambiguous definitions, implicit casts and arbitrary cl
     {...definition,columns:[a,{...b,defaultValue:0}]}, {...definition,primaryKey:['sku','sku']},
     {...definition,primaryKey:['unknown']}, {...definition,mysql:{charset:'x',collation:'y'}},
   ]) expect(()=>createStatements('sqlite',target,d as typeof definition)).toThrow();
-  const mysql={columns:[{name:'id',type:'int',nullable:false}],primaryKey:['id'],indexes:[],
+  const mysql={columns:[{name:'id',type:'int',nullable:false,defaultValue:null}],primaryKey:['id'],indexes:[],uniqueConstraints:[],
     mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}};
   expect(createStatements('mysql',target,mysql).sql).toContain('ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin');
   expect(()=>createStatements('mysql',target,{...mysql,mysql:{...mysql.mysql,collation:'x; DROP'}})).toThrow();
@@ -36,7 +36,7 @@ it('rejects incomplete or ambiguous definitions, implicit casts and arbitrary cl
 });
 
 it('binds the entire ordered group and rejects omitted statements, stale contracts and swapped columns',()=>{
-  const ix={name:'ix_pair',columns:['sku','store']},second={name:'ix_store',columns:['store']};
+  const ix={name:'ix_pair',unique:false,columns:['sku','store']},second={name:'ix_store',unique:false,columns:['store']};
   const indexed={...definition,indexes:[ix,second]};
   const indexSql=['CREATE INDEX main."ix_pair" ON "stock" ("sku", "store")',
     'CREATE INDEX main."ix_store" ON "stock" ("store")'];
@@ -58,7 +58,7 @@ it('binds the entire ordered group and rejects omitted statements, stale contrac
     expect(()=>createRequest('sqlite',{...input,indexSql:altered},false)).toThrow();
   }
   for(const items of [[ix,ix],[second,ix],[ix,{...ix,name:'ix_PAIR'}],[{...ix,columns:[]}],[{...ix,columns:['SKU']}],
-    [{...ix,columns:['sku','sku']}],[{...ix,columns:['missing']}],[{...ix,unique:true}],[{...ix,name:'StocK'}],
+    [{...ix,columns:['sku','sku']}],[{...ix,columns:['missing']}],[{...ix,unique:'yes'} as never],[{...ix,name:'StocK'}],
     [{...ix,name:'sqlite_hidden'}],[{...ix,name:'bad;sql'}],Array(1),
     Array.from({length:33},(_,i)=>({...ix,name:'ix_'+String(i).padStart(2,'0')}))]) {
     expect(()=>createStatements('sqlite',target,{...indexed,indexes:items})).toThrow();
@@ -66,4 +66,68 @@ it('binds the entire ordered group and rejects omitted statements, stale contrac
   expect(()=>createStatements('postgresql',{...target,schema:'audit'},
     {...indexed,indexes:[{...ix,name:'stock_pkey'}]})).toThrow();
   expect(()=>createStatements('mysql',target,{...mysql,indexes:[{...ix,name:'primary'}]})).toThrow();
+});
+
+it('preserves literal defaults, unique indexes and separately named constraints without evaluating expressions',()=>{
+  const d={...definition,columns:[
+    {...definition.columns[0],defaultValue:{kind:'text' as const,value:"茶具 O'Reilly; --"}},
+    {...definition.columns[1],defaultValue:{kind:'number' as const,value:'-32'}},
+  ],indexes:[{name:'ux_sku',columns:['sku'],unique:true}],
+    uniqueConstraints:[{name:'uq_pair',columns:['sku','store']}]};
+  const clauses=`"sku" TEXT NOT NULL DEFAULT '茶具 O''Reilly; --', "store" INTEGER NOT NULL DEFAULT -32, PRIMARY KEY ("store", "sku"), CONSTRAINT "uq_pair" UNIQUE ("sku", "store")`;
+  expect(createStatements('sqlite',target,d)).toEqual({sql:'CREATE TABLE main."stock" ('+clauses+')',
+    indexSql:['CREATE UNIQUE INDEX main."ux_sku" ON "stock" ("sku")']});
+  expect(createStatements('postgresql',{...target,schema:'main'},d)).toEqual({sql:'CREATE TABLE "main"."stock" ('+clauses+')',
+    indexSql:['CREATE UNIQUE INDEX "ux_sku" ON "main"."stock" ("sku")']});
+  const mysql={...d,uniqueConstraints:[],columns:d.columns.map((c,i)=>({...c,type:i?'int':'varchar(40)'})),
+    mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}};
+  expect(createStatements('mysql',target,mysql).sql).toContain("DEFAULT '茶具 O''Reilly; --', `store` int NOT NULL DEFAULT -32");
+  expect(createStatements('mysql',target,mysql).sql).toContain('UNIQUE KEY `ux_sku` (`sku`)');
+  const noPk={...mysql,primaryKey:[],indexes:[{name:'z_sku',columns:['sku'],unique:true},
+    {name:'b_store',columns:['store'],unique:true},{name:'a_pair',columns:['sku','store'],unique:false}]};
+  expect(createStatements('mysql',target,noPk).sql).toContain('UNIQUE KEY `z_sku` (`sku`), UNIQUE KEY `b_store` (`store`), KEY `a_pair`');
+  expect(()=>createStatements('mysql',target,{...noPk,indexes:noPk.indexes.slice(1).reverse()})).toThrow();
+  const [z,b,a]=noPk.indexes;
+  const mixed={...definition,indexes:[a,z,b]};
+  expect(createStatements('sqlite',target,mixed).indexSql[1]).toContain('UNIQUE INDEX main."z_sku"');
+  expect(()=>createStatements('sqlite',target,{...mixed,indexes:[z,a,b]})).toThrow();
+  expect(()=>createStatements('postgresql',{...target,schema:'audit'},mixed)).toThrow();
+  expect(()=>createStatements('mysql',target,{...mysql,uniqueConstraints:d.uniqueConstraints})).toThrow();
+  const pg={...target,schema:'main'};
+  expect(createStatements('postgresql',pg,{...definition,columns:[...definition.columns,
+    {name:'visible',type:'boolean',nullable:false,defaultValue:{kind:'boolean',value:'false'}}]}).sql)
+    .toContain('"visible" boolean NOT NULL DEFAULT FALSE');
+  for (const invalid of [{name:'ux_sku',columns:['sku']},{name:'stock_pkey',columns:['sku']},
+      {name:null,columns:['sku']},{name:'uq',columns:['sku','sku']}]) {
+    expect(()=>createStatements('postgresql',pg,{...d,uniqueConstraints:[invalid]})).toThrow();
+  }
+  const {uniqueConstraints,...legacy}=d;
+  for(const invalid of [legacy,{...d,indexes:[{name:'ix',columns:['sku']}]},
+    {...d,columns:[{name:'sku',type:'TEXT',nullable:false},d.columns[1]]},
+    {...d,uniqueConstraints:[{name:null,columns:['missing']}]},
+    {...d,uniqueConstraints:[{name:null,columns:['sku']},{name:'q',columns:['sku']}]}]){
+    expect(()=>createStatements('sqlite',target,invalid as never)).toThrow();
+  }
+});
+
+it('forbids malformed literals, incompatible types and out-of-range constants',()=>{
+  const literal=(engine:'mysql'|'sqlite'|'postgresql',type:string,kind:string,value:string)=>
+    createStatements(engine,{...target,...(engine==='postgresql'&&{schema:'audit'})},{
+      columns:[{name:'a',type,nullable:true,defaultValue:{kind:kind as 'text',value}}],
+      indexes:[],uniqueConstraints:[],primaryKey:[],...(engine==='mysql'&&{mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}})});
+  for(const v of ['+2','003','1+3','1; SELECT 2','1e2','1.1','9223372036854775808','NaN','1\n'])
+    expect(()=>literal('sqlite','INTEGER','number',v)).toThrow();
+  for(const v of ['0','-1','-9223372036854775808'])expect(literal('sqlite','INTEGER','number',v).sql).toContain('DEFAULT '+v);
+  expect(literal('mysql','bigint unsigned','number','18446744073709551615').sql).toContain('18446744073709551615');
+  expect(literal('postgresql','numeric(6,2)','number','-9999.01').sql).toContain('-9999.01');
+  expect(literal('postgresql','text','text','').sql).toContain("DEFAULT ''");
+  for (const [engine,type,kind,value] of [
+    ['sqlite','TEXT','text','x\0'],['sqlite','TEXT','text','\u202Etxt'],['sqlite','TEXT','number','2'],
+    ['mysql','varchar(3)','text','abcd'],['mysql','int unsigned','number','-1'],['mysql','decimal(5,2)','number','1000.12'],
+    ['mysql','char(3)','text','a '],['mysql','decimal(5,2)','number','2.1'],
+    ['mysql','varchar(8)','text','a\\b'],['postgresql','smallint','number','32768'],['postgresql','integer','text','2'],
+    ['postgresql','numeric(6,2)','number','1.001'],['postgresql','boolean','boolean','TRUE OR true'],
+    ['postgresql','character varying','sql','now()']]) {
+    expect(()=>literal(engine as 'mysql',type,kind,value)).toThrow();
+  }
 });

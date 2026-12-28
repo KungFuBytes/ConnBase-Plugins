@@ -63,11 +63,19 @@ SQLite 在执行前和分批返回行时响应取消，无法打断正在运行�
 
 ### 按来源创建空表
 
-开发版 MySQL 2.1.15、PostgreSQL 2.0.13 和 SQLite 2.0.13 实现 `sql.schema-create`。按原序保留普通列、可选主键及普通非唯一索引的各个键列。创建前核实名称可用，创建后回读完整定义和零行结果。不会复制行数据。遇到默认值、外键、触发器、特殊索引或无法核实的属性会停止预览。
+开发版 MySQL 2.1.16、PostgreSQL 2.0.14 和 SQLite 2.0.14 实现 `sql.schema-create`。按原序保留列、可选主键、常量默认值、普通索引和唯一键。创建前核实名称可用，创建后回读完整定义和零行结果。不会复制行数据。遇到计算表达式、外键、触发器、特殊索引或无法核实的属性会停止预览。
+
+每列必填 `defaultValue`。没有默认值时传 `null`。数字、文本和布尔常量用 `{kind, value}` 表示，十进制值按字符串传递。只接受本引擎与列类型可完整复现的常量。带默认值的 SQL 只在预览中展示，避免将其写入审计日志。
 
 MySQL 目标必须启用 `STRICT_TRANS_TABLES` 或 `STRICT_ALL_TABLES`，同时启用 `innodb_strict_mode`。否则非唯一索引有可能在建表时被截短。驱动核验预览和执行各自使用的会话，不改服务器设置。
 
-每表最多 32 个普通索引，`definition.indexes` 按名称升序排列。MySQL 将 `KEY` 放在建表语句内，`indexSql` 为空数组。PostgreSQL 与 SQLite 依次执行 `sql` 和 `indexSql` 中的各条语句，分别在同一事务与同一文件副本内核验。两端使用不同 Schema 或独立 SQLite 文件可避开同名索引冲突。
+每表的 `indexes` 和 `uniqueConstraints` 合计最多 32 项，无相应内容传空数组。独立索引必须明确 `unique`。同时违反多个唯一键时，索引顺序可能改变更新命中的行。
+
+- MySQL 将 `UNIQUE KEY` 和 `KEY` 放在建表语句内，`indexSql` 为空数组。唯一键沿用 `SHOW CREATE TABLE` 顺序，普通索引随后按名排列。
+- PostgreSQL 在表内声明唯一约束，按名排列独立索引，在同一事务中逐条创建和核验。
+- SQLite 在表内声明唯一约束。按名排列索引后保留普通索引的位置，剩余位置按来源 `PRAGMA index_list` 的 `seq` 降序依次填入独立唯一索引。在同一文件副本内核验，无法保持约束与主键顺序时拒绝预览。
+
+PostgreSQL 两端使用不同 Schema、SQLite 两端使用独立文件，可避开同名索引冲突。
 
 MySQL 2.1.13 在严格追加和合并时也会核实 `partial_revokes` 处于关闭状态。若无法确认目标触发器可见，请保留原权限设置并交由管理员核查。
 

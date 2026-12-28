@@ -1,6 +1,6 @@
 import type { Client } from 'pg';
 import { qualifyTable } from '../../sdk/driver';
-import { createStatements, type CreateDefinition, type CreateRequest, type CreateResult } from '../schemaCreate';
+import { createStatements, type CreateDefault, type CreateDefinition, type CreateRequest, type CreateResult } from '../schemaCreate';
 import { schemaDigest } from '../schemaSession';
 import { lockedSchemaWork } from './schemaSession';
 
@@ -8,8 +8,10 @@ import { lockedSchemaWork } from './schemaSession';
 // Reject semantics which cannot be represented by CreateDefinition, including options that
 // TableStructure intentionally omits. All checks use the same locked, schema-qualified table.
 const ordinary = `
-  SELECT t.oid FROM pg_catalog.pg_class t JOIN pg_am am ON am.oid=t.relam
+  SELECT t.oid, ARRAY(SELECT conname::text FROM pg_constraint WHERE conrelid=t.oid AND contype='u') AS unique_constraints
+  FROM pg_catalog.pg_class t JOIN pg_am am ON am.oid=t.relam
   WHERE t.oid=$1::regclass AND am.amname='heap' AND t.reloptions IS NULL
+    AND current_setting('server_encoding')<>'SQL_ASCII'
     AND t.reltablespace=0 AND t.relacl IS NULL AND t.relreplident='d' AND NOT t.relforcerowsecurity
     AND obj_description(t.oid,'pg_class') IS NULL
     AND NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=t.oid)
@@ -21,18 +23,28 @@ const ordinary = `
       SELECT 1 FROM pg_attribute a JOIN pg_type ty ON ty.oid=a.atttypid
       WHERE a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped AND (
         ty.typnamespace<>'pg_catalog'::regnamespace OR ty.typtype<>'b' OR a.attndims<>0
-        OR a.attcollation<>ty.typcollation OR a.attstorage<>ty.typstorage OR a.atthasdef OR a.atthasmissing
+        OR a.attcollation<>ty.typcollation OR a.attstorage<>ty.typstorage OR a.atthasmissing
+        OR a.atthasdef<>EXISTS (SELECT 1 FROM pg_attrdef df WHERE df.adrelid=t.oid AND df.adnum=a.attnum)
+        OR EXISTS (SELECT 1 FROM pg_attrdef df JOIN pg_depend dep
+                   ON dep.classid='pg_attrdef'::regclass AND dep.objid=df.oid
+                   WHERE df.adrelid=t.oid AND df.adnum=a.attnum AND dep.deptype<>'a')
         OR a.attgenerated<>'' OR a.attidentity<>'' OR NOT a.attislocal OR a.attinhcount<>0
         OR a.attacl IS NOT NULL OR a.attstattarget>=0 OR coalesce(to_jsonb(a)->>'attcompression','')<>''
         OR EXISTS (SELECT 1 FROM unnest(a.attoptions) v WHERE v !~ '^pg_attver=[0-9]+$')
         OR col_description(t.oid,a.attnum) IS NOT NULL))
     AND NOT EXISTS (
       SELECT 1 FROM pg_constraint c WHERE c.confrelid=t.oid OR (c.conrelid=t.oid AND (
-        c.contype<>'p' OR c.conname<>t.relname||'_pkey' OR c.condeferrable OR c.condeferred
-        OR NOT c.convalidated OR obj_description(c.oid,'pg_constraint') IS NOT NULL)))
+        c.contype NOT IN ('p','u') OR (c.contype='p' AND c.conname<>t.relname||'_pkey')
+        OR c.condeferrable OR c.condeferred OR NOT c.convalidated OR NOT c.conislocal OR c.coninhcount<>0
+        OR c.conparentid<>0 OR obj_description(c.oid,'pg_constraint') IS NOT NULL
+        OR NOT EXISTS (SELECT 1 FROM pg_index own JOIN pg_class backing ON backing.oid=own.indexrelid
+                       WHERE own.indrelid=t.oid AND own.indexrelid=c.conindid AND backing.relname=c.conname
+                         AND own.indisunique AND own.indisprimary=(c.contype='p')
+                         AND c.conkey=ARRAY(SELECT unnest(own.indkey))))))
     AND NOT EXISTS (
       SELECT 1 FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid JOIN pg_am ia ON ia.oid=idx.relam
-      WHERE i.indrelid=t.oid AND (i.indisprimary<>i.indisunique OR NOT i.indimmediate OR i.indisexclusion
+      WHERE i.indrelid=t.oid AND ((i.indisprimary AND NOT i.indisunique) OR NOT i.indimmediate OR i.indisexclusion
+        OR coalesce((to_jsonb(i)->>'indnullsnotdistinct')::boolean,false)
         OR NOT i.indisready OR NOT i.indisvalid OR NOT i.indislive OR i.indisclustered OR i.indisreplident
         OR i.indexprs IS NOT NULL OR i.indpred IS NOT NULL OR i.indnatts<>i.indnkeyatts OR ia.amname<>'btree'
         OR idx.relkind<>'i' OR idx.relpersistence<>'p' OR idx.relnamespace<>t.relnamespace OR idx.relowner<>t.relowner
@@ -46,13 +58,31 @@ const ordinary = `
                         OR col_description(idx.oid,x.attnum) IS NOT NULL))
         OR (i.indisprimary AND NOT EXISTS (
               SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='p' AND c.conindid=idx.oid))
-        OR (NOT i.indisprimary AND EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid=idx.oid))
+        OR EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid=idx.oid AND c.conrelid<>t.oid)
         OR EXISTS (
           SELECT 1 FROM unnest(i.indkey) WITH ORDINALITY k(num,pos)
           LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.num
           LEFT JOIN pg_opclass op ON op.oid=i.indclass[k.pos::integer-1]
           WHERE k.num<=0 OR i.indoption[k.pos::integer-1]<>0 OR i.indcollation[k.pos::integer-1]<>a.attcollation
+            OR pg_get_indexdef(idx.oid,k.pos::integer,false)<>quote_ident(a.attname)
             OR op.opcdefault IS NOT TRUE OR op.opcnamespace<>'pg_catalog'::regnamespace)))`;
+
+// pg_get_expr omits implicit assignment casts, but decorates negative and wide
+// constants with their scalar type. Never evaluate the expression or reuse it as SQL.
+function constant(type: string, expression: string | null): CreateDefault | null {
+  if (expression === null) return null;
+  if (type === 'boolean' && (expression === 'true' || expression === 'false')) {
+    return { kind: 'boolean', value: expression };
+  }
+  const text = /^'((?:[^']|'')*)'::(text|character varying)$/.exec(expression);
+  if (text && text[2] === type.split('(')[0]) return { kind: 'text', value: text[1].replaceAll("''", "'") };
+  if (/^(?:smallint|integer|bigint|numeric(?:\(\d+,\d+\))?)$/.test(type)) {
+    const quoted = /^'(-?\d+(?:\.\d+)?)'::(smallint|integer|bigint|numeric)$/.exec(expression);
+    if (quoted && (quoted[2] === 'numeric' || !quoted[1].includes('.'))) return { kind: 'number', value: quoted[1] };
+    if (/^-?\d+(?:\.\d+)?$/.test(expression)) return { kind: 'number', value: expression };
+  }
+  throw Error();
+}
 
 async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
   const { database, schema, table } = req;
@@ -64,15 +94,25 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
     const primary = indexes.filter(i => i.primary);
     const secondary = indexes.filter(i => !i.primary);
     if (primary.length > 1 || primary.some(i => !i.unique || i.name !== table + '_pkey') ||
-        secondary.some(i => i.unique || !addableIndexes.includes(i.name)) || foreignKeys.length ||
-        (await db.query(ordinary, [target])).rows.length !== 1) throw Error();
+        secondary.some(i => !i.unique && !addableIndexes.includes(i.name)) || foreignKeys.length) throw Error();
+    const { rows } = await db.query(ordinary, [target]);
+    if (rows.length !== 1 || !Array.isArray(rows[0].unique_constraints)) throw Error();
+    // A UNIQUE constraint owns an index of the same name. The catalog query
+    // verifies ownership and key order, so do not emit the backing index twice.
+    const constraints = new Set<string>(rows[0].unique_constraints);
+    if (constraints.size !== rows[0].unique_constraints.length ||
+        [...constraints].some(name => !secondary.some(i => i.unique && i.name === name))) throw Error();
     const primaryKey = primary[0]?.columns ?? [];
-    if (columns.some(c => c.primaryKey !== primaryKey.includes(c.name) || c.defaultValue !== null ||
+    if (columns.some(c => c.primaryKey !== primaryKey.includes(c.name) ||
         c.autoIncrement || c.comment !== undefined)) throw Error();
     const definition: CreateDefinition = {
-      columns: columns.map(({name,type,nullable}) => ({name,type,nullable})), primaryKey,
+      columns: columns.map(({name,type,nullable,defaultValue}) => ({
+        name, type, nullable, defaultValue: constant(type, defaultValue),
+      })), primaryKey,
+      uniqueConstraints: secondary.filter(i => constraints.has(i.name)).map(({ name, columns }) => ({ name, columns }))
+        .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
       // Catalog order reflects OIDs. Sort names only, never the keys inside each index.
-      indexes: secondary.map(({ name, columns }) => ({ name, columns }))
+      indexes: secondary.filter(i => !constraints.has(i.name)).map(({ name, columns, unique }) => ({ name, columns, unique }))
         .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
     };
     createStatements('postgresql', req, definition);
@@ -85,7 +125,10 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal) {
 // must leave this proof valid. A missing name cannot be locked: CREATE itself is the arbiter.
 async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'source' }>,
     statements: ReturnType<typeof createStatements>, occupied: boolean) {
-  const names = [req.table, ...req.definition.indexes.map(i => i.name)];
+  const names = [req.table, ...req.definition.indexes.map(i => i.name), ...req.definition.uniqueConstraints.map(i => {
+    if (i.name === null) throw Error();
+    return i.name;
+  })];
   if (req.definition.primaryKey.length) names.push(req.table + '_pkey');
   if (new Set(names).size !== names.length || names.some(name => Buffer.byteLength(name) > 63)) throw Error();
   const { rows } = await db.query(`
@@ -95,11 +138,12 @@ async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'sour
            EXISTS (SELECT 1 FROM pg_type WHERE typnamespace=n.oid AND typname=$3) AS occupied
     FROM pg_catalog.pg_database d JOIN pg_namespace n ON n.nspname=$2
     WHERE d.datname=current_database() AND d.datname=$1 AND has_schema_privilege(n.oid,'USAGE')
+      AND current_setting('server_encoding')<>'SQL_ASCII'
       AND has_schema_privilege(n.oid,'CREATE') AND NOT pg_is_other_temp_schema(n.oid)
       AND NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtenabled<>'D'
                       AND (evttags IS NULL OR 'CREATE TABLE'=ANY(evttags)
                            OR ($5::boolean AND 'CREATE INDEX'=ANY(evttags))))`,
-  [req.database, req.schema, req.table, names, statements.indexSql.length > 0]);
+  [req.database, req.schema, req.table, names, names.length > 1]);
   if (rows.length !== 1 || rows[0].occupied !== occupied ||
       rows[0].relations !== (occupied ? names.length : 0)) throw Error();
   const { dbid, namespace, nspowner, nspacl, role, started, port } = rows[0];
@@ -113,6 +157,11 @@ function sameStatements(a: ReturnType<typeof createStatements>, b: ReturnType<ty
 }
 
 export async function postgresCreate(db: Client, req: CreateRequest, signal: AbortSignal): Promise<CreateResult> {
+  // Both the deparser and the generated literals must treat backslashes as data.
+  await db.query('SET LOCAL standard_conforming_strings = on');
+  // node-postgres sends UTF-8 bytes. A different wire encoding can read back
+  // those same bytes but leave a different string stored in the database.
+  await db.query("SET LOCAL client_encoding = 'UTF8'");
   if (req.action === 'source') return readTable(db, req, signal);
   const statements = createStatements('postgresql', req, req.definition);
   await db.query('SET LOCAL search_path = pg_catalog');

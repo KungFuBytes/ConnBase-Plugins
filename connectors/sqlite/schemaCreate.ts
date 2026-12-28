@@ -1,13 +1,13 @@
 import type { Database } from 'sql.js';
-import { quoteIdent } from '../../sdk/driver';
-import { createStatements, type CreateDefinition, type CreateRequest, type CreateResult } from '../../drivers/schemaCreate';
-import { schemaDigest } from '../../drivers/schemaSession';
-import { inspectSqlite } from './schemaSession';
+import { quoteIdent, type TableStructure } from '../../sdk/driver';
+import { createStatements, type CreateDefault, type CreateDefinition, type CreateRequest, type CreateResult } from '../../drivers/schemaCreate';
+import { schemaDigest, schemaName } from '../../drivers/schemaSession';
+import { inspectSqliteDetails } from './schemaSession';
 
-const unsupported = '仅支持带有可选主键和普通非唯一索引的 SQLite 基表，不能包含其他约束、触发器或表选项。';
+const unsupported = '无法完整复制 SQLite 表定义，请检查默认值、约束、索引、触发器和表选项。';
 
-function exists(db: Database, sql: string, table: string) {
-  const stmt = db.prepare(sql, [table]);
+function exists(db: Database, sql: string, ...args: string[]) {
+  const stmt = db.prepare(sql, args);
   try { return stmt.step(); } finally { stmt.free(); }
 }
 
@@ -29,83 +29,143 @@ function checkIncomingKeys(db: Database, table: string) {
   if (referenced) throw Error('已有 SQLite 外键引用目标表名，无法安全创建表。');
 }
 
-// PRAGMA alone omits CHECK, conflict policies and some collation/rowid details.
-// Accept only the plain column and PK clauses that the generator can reproduce.
-function plainDdl(ddl: string, table: string, { columns, primaryKey }: CreateDefinition) {
-  const tokens = ddl.match(/"[^"]*"|\x60[^\x60]*\x60|\[[^\]]*\]|[\p{L}\p{N}_$]+|\S/gu) ?? [];
+// PRAGMA omits constraint names and conflict policies, and strips parentheses
+// from defaults. Match the whole DDL, including punctuation inside text literals.
+function plainDdl({ ddl, table, columns }: TableStructure, primaryKey: string[]) {
+  const tokens = ddl.match(/'(?:''|[^'])*'|"[^"]*"|\x60[^\x60]*\x60|\[[^\]]*\]|-?\d+(?:\.\d+)?|[\p{L}\p{N}_$]+|\S/gu) ?? [];
+  const uniqueConstraints: CreateDefinition['uniqueConstraints'] = [];
   let pos = 0;
+  const at = (word: string) => tokens[pos]?.toUpperCase() === word;
   function take(word: string) {
-    if (tokens[pos]?.toUpperCase() !== word) return false;
+    if (!at(word)) return false;
     pos++;
     return true;
   }
   function need(word: string) {
     if (!take(word)) throw Error(unsupported);
   }
-  function name(value: string) {
-    if (![value, '"' + value + '"', '`' + value + '`', '[' + value + ']'].includes(tokens[pos++])) {
-      throw Error(unsupported);
-    }
+  function identifier() {
+    const token = tokens[pos++];
+    if (!token) throw Error(unsupported);
+    const value = /^["\x60\[]/.test(token) ? token.slice(1,-1) : token;
+    if (!schemaName('sqlite',value)) throw Error(unsupported);
+    return value;
+  }
+  function uniqueName() {
+    const name = take('CONSTRAINT') ? identifier() : null;
+    need('UNIQUE');
+    return name;
+  }
+  function fields() {
+    need('(');
+    const names = [identifier()];
+    while (take(',')) names.push(identifier());
+    need(')');
+    return names;
   }
   need('CREATE');
   need('TABLE');
-  name(table);
+  if (identifier() !== table) throw Error(unsupported);
   need('(');
-  let inline = false;
-  function inlineKey(column: string) {
-    if (inline || primaryKey.length !== 1 || primaryKey[0] !== column) throw Error(unsupported);
-    need('KEY');
-    inline = true;
-  }
-  for (const [i, column] of columns.entries()) {
-    if (i) need(',');
-    name(column.name);
-    need(column.type.toUpperCase());
-    if (take('PRIMARY')) inlineKey(column.name);
-    if (!column.nullable) { need('NOT'); need('NULL'); }
-    else take('NULL');
-    if (take('PRIMARY')) inlineKey(column.name);
-  }
-  if (primaryKey.length && !inline) {
-    need(',');
-    need('PRIMARY');
-    need('KEY');
-    need('(');
-    for (const [i, key] of primaryKey.entries()) {
-      if (i) need(',');
-      name(key);
+  let primary = false;
+  function verifyPrimary(names: string[]) {
+    if (primary || names.length !== primaryKey.length || names.some((name,i) => name !== primaryKey[i])) {
+      throw Error(unsupported);
     }
-    need(')');
+    primary = true;
+  }
+  const definitions = columns.map(({name,type,nullable,defaultValue:raw},i) => {
+    if (i) need(',');
+    if (identifier() !== name) throw Error(unsupported);
+    need(type.toUpperCase());
+    let defaultValue: CreateDefault | null = null;
+    let allowsNull: boolean | undefined;
+    while (tokens[pos] !== ',' && tokens[pos] !== ')') {
+      if (take('PRIMARY')) {
+        need('KEY');
+        verifyPrimary([name]);
+      } else if (take('DEFAULT')) {
+        if (defaultValue !== null || raw === null || tokens[pos++] !== raw) throw Error(unsupported);
+        // The shared generator validates both the exact constant and the column's type.
+        if (/^'(?:''|[^'])*'$/.test(raw)) defaultValue = { kind:'text', value:raw.slice(1,-1).replaceAll("''","'") };
+        else defaultValue = { kind:'number', value:raw };
+      } else if (at('NOT') || at('NULL')) {
+        if (allowsNull !== undefined) throw Error(unsupported);
+        allowsNull = !take('NOT');
+        need('NULL');
+      } else {
+        uniqueConstraints.push({ name:uniqueName(), columns:[name] });
+      }
+    }
+    if ((allowsNull ?? true) !== nullable || (raw === null) !== (defaultValue === null)) throw Error(unsupported);
+    return {name,type,nullable,defaultValue};
+  });
+  while (take(',')) {
+    if (take('PRIMARY')) {
+      need('KEY');
+      verifyPrimary(fields());
+    } else {
+      uniqueConstraints.push({ name:uniqueName(), columns:fields() });
+    }
   }
   need(')');
   need(';');
-  if (pos !== tokens.length) throw Error(unsupported);
+  if (pos !== tokens.length || primary !== (primaryKey.length > 0)) throw Error(unsupported);
+  return { columns:definitions, uniqueConstraints };
 }
 
 function source(db: Database, req: CreateRequest, storage: string) {
-  const { structure, identity, revision, addableIndexes } = inspectSqlite(db, req.database, req.table, true, storage);
-  const { indexes, columns, foreignKeys, ddl } = structure;
-  const ordinary = indexes.filter(i => !i.primary);
-  if (ordinary.some(i => i.unique || !addableIndexes.includes(i.name)) || foreignKeys.length ||
-      columns.some(c => c.defaultValue !== null) ||
+  const { inspection, keys, rawDdl } = inspectSqliteDetails(db, req.database, req.table, true, storage);
+  // Both the schema and table_xinfo can decode invalid bytes to the same
+  // replacement character. Round-trip the bound text in the database encoding.
+  if (!exists(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=? " +
+      "AND CAST(sql AS BLOB)=CAST(? AS BLOB)", req.table, rawDdl)) {
+    throw Error('SQLite 表定义包含无法原样读取的文本。');
+  }
+  const { structure, identity, revision } = inspection;
+  const { indexes, columns, foreignKeys } = structure;
+  if (keys.some(({simple,origin,index}) => !simple ||
+      (origin !== 'c' && !(index.unique && (origin === 'pk' || origin === 'u')))) || foreignKeys.length ||
       exists(db, "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE", req.table)) {
     throw Error(unsupported);
   }
   // An INTEGER PRIMARY KEY alias for rowid has no backing index. All other PK
   // orders come from index_xinfo, not from the table's column order.
   const primary = indexes.find(i => i.primary);
-  const keys = columns.filter(c => c.primaryKey);
-  if (primary ? !primary.unique || primary.columns.length !== keys.length ||
-      !keys.every(c => primary.columns.includes(c.name)) :
-      keys.length && (keys.length !== 1 || keys[0].type.toUpperCase() !== 'INTEGER')) throw Error(unsupported);
+  const pk = columns.filter(c => c.primaryKey);
+  if (primary ? !primary.unique || primary.columns.length !== pk.length ||
+      !pk.every(c => primary.columns.includes(c.name)) :
+      pk.length && (pk.length !== 1 || pk[0].type.toUpperCase() !== 'INTEGER')) throw Error(unsupported);
+  const primaryKey = primary?.columns ?? pk.map(c => c.name);
+  const parsed = plainDdl(structure, primaryKey);
+  // A targetless UPSERT can hit different rows depending on which unique index
+  // SQLite checks first. Build in reverse index_list order, including implicit
+  // indexes. An INTEGER rowid alias has no physical index to put before UNIQUE.
+  const creationOrder = [...keys].sort((a,b) => Number(b.seq) - Number(a.seq));
+  if (creationOrder.some((key,i) => key.seq !== keys.length-1-i)) throw Error(unsupported);
+  const unique = creationOrder.filter(k => k.index.unique);
+  const declarations = [
+    ...(primary ? [{origin:'pk',columns:primaryKey}] : []),
+    ...parsed.uniqueConstraints.map(c => ({origin:'u',columns:c.columns})),
+  ];
+  if (unique.length < declarations.length || unique.some(({origin,index},i) => {
+    const declared = declarations[i];
+    if (!declared) return origin !== 'c';
+    return origin !== declared.origin || index.columns.length !== declared.columns.length ||
+      index.columns.some((column,j) => column !== declared.columns[j]);
+  })) throw Error('无法按原顺序还原 SQLite 主键与唯一索引，可能改变冲突处理结果。');
+
+  // Keep ordinary indexes in their canonical slots. Only unique slots depend
+  // on creation order. Reading the staged table uses this same check.
+  let position = declarations.length;
   const definition: CreateDefinition = {
-    columns: columns.map(({ name, type, nullable }) => ({ name, type, nullable })),
-    primaryKey: primary?.columns ?? keys.map(c => c.name),
-    // inspectSqlite sorts index names by JS code units and key parts by seqno.
-    indexes: ordinary.map(({ name, columns }) => ({ name, columns })),
+    ...parsed, primaryKey,
+    indexes: keys.filter(k => k.origin === 'c').map(key => {
+      const index = key.index.unique ? unique[position++].index : key.index;
+      return { name:index.name, columns:index.columns, unique:index.unique };
+    }),
   };
   createStatements('sqlite', req, definition);
-  plainDdl(ddl, req.table, definition);
   return { kind: 'source' as const, identity, revision, definition };
 }
 
