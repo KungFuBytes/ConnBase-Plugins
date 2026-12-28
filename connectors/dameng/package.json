@@ -1,0 +1,8 @@
+{
+  "name": "@connbase/connector-dameng",
+  "private": true,
+  "version": "2.0.1",
+  "dependencies": {
+    "dmdb": "^1.0.52452"
+  }
+}

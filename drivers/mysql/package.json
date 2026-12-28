@@ -1,0 +1,9 @@
+{
+  "name": "@connbase/driver-mysql",
+  "private": true,
+  "version": "2.0.0",
+  "exports": "./adapter.ts",
+  "dependencies": {
+    "mysql2": "^3.14.1"
+  }
+}

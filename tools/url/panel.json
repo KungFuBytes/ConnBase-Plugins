@@ -1,0 +1,7 @@
+{
+  "action": "encode",
+  "reverse": "decode",
+  "primary": "编码",
+  "secondary": "解码",
+  "placeholder": "输入 URL 参数值或百分号编码的文本"
+}

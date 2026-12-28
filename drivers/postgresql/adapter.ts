@@ -1,0 +1,438 @@
+import {
+  assertReadOnlySql,
+  buildDDLStatements,
+  buildMutationSql,
+  buildTlsOptions,
+  qualifyTable,
+  quoteIdent,
+  splitSqlStatements,
+  type ApplyMutationsRequest,
+  type ApplyMutationsResult,
+  type ColumnMeta,
+  type ConnectionConfig,
+  type DDLChangeRequest,
+  type DatabaseTree,
+  type ForeignKeyMeta,
+  type IndexMeta,
+  type QueryExecutionResponse,
+  type QueryResultSet,
+  type SchemaNode,
+  type SqlAdapter,
+  type TableDataRequest,
+  type TableDataResponse,
+  type TableMeta,
+  type TableStructure,
+} from '../../sdk/driver';
+import { Pool, type PoolConfig } from 'pg';
+
+export class PostgresAdapter implements SqlAdapter {
+  readonly kind = 'sql' as const;
+  private readonly pools = new Map<string, Pool>();
+  private readonly defaultDb: string;
+  private readonly readOnly: boolean;
+
+  constructor(
+    private readonly config: ConnectionConfig,
+    private readonly effectiveHost: string,
+    private readonly effectivePort: number
+  ) {
+    this.defaultDb = config.database || 'postgres';
+    this.readOnly = Boolean(config.readOnly);
+  }
+
+  private createPoolForDb(database: string): Pool {
+    const sslOpts = buildTlsOptions(this.config.ssl);
+    const poolCfg: PoolConfig = {
+      host: this.effectiveHost,
+      port: this.effectivePort || 5432,
+      user: this.config.username || 'postgres',
+      password: this.config.password || '',
+      database,
+      max: 5,
+      connectionTimeoutMillis: this.config.connectionTimeoutMs || 15000,
+      ...(sslOpts ? { ssl: sslOpts } : {}),
+    };
+    return new Pool(poolCfg);
+  }
+
+  private getPool(database?: string): Pool {
+    const dbName = database || this.defaultDb;
+    let pool = this.pools.get(dbName);
+    if (!pool) {
+      pool = this.createPoolForDb(dbName);
+      this.pools.set(dbName, pool);
+    }
+    return pool;
+  }
+
+  async connect(): Promise<void> {
+    const pool = this.getPool(this.defaultDb);
+    const client = await pool.connect();
+    client.release();
+  }
+
+  async disconnect(): Promise<void> {
+    const closing = Array.from(this.pools.values()).map((p) => p.end().catch(() => {}));
+    await Promise.all(closing);
+    this.pools.clear();
+  }
+
+  async ping(): Promise<{ version: string; latencyMs: number }> {
+    const pool = this.getPool();
+    const start = performance.now();
+    const res = await pool.query('SHOW server_version');
+    const ver = String(res.rows[0]?.server_version ?? 'PostgreSQL');
+    return { version: `PostgreSQL ${ver}`, latencyMs: Math.round(performance.now() - start) };
+  }
+
+  async getSchemaTree(): Promise<DatabaseTree> {
+    const mainPool = this.getPool();
+    let dbNames: string[];
+    if (this.config.database) {
+      dbNames = [this.config.database];
+    } else {
+      const dbRes = await mainPool.query(
+        `SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname ASC`
+      );
+      dbNames = dbRes.rows.map((r) => String(r.datname));
+    }
+
+    const databases: DatabaseTree['databases'] = [];
+    for (const dbName of dbNames) {
+      try {
+        const pool = this.getPool(dbName);
+        const schemaRes = await pool.query(
+          `SELECT schema_name FROM information_schema.schemata
+           WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+             AND schema_name NOT LIKE 'pg_toast%'
+             AND schema_name NOT LIKE 'pg_temp%'
+           ORDER BY schema_name ASC`
+        );
+        const tableRes = await pool.query(
+          `SELECT table_schema, table_name, table_type
+           FROM information_schema.tables
+           WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+           ORDER BY table_schema, table_name ASC`
+        );
+
+        const schemaMap = new Map<string, SchemaNode>();
+        for (const s of schemaRes.rows) {
+          const sName = String(s.schema_name);
+          schemaMap.set(sName, { name: sName, tables: [], views: [] });
+        }
+
+        for (const t of tableRes.rows) {
+          const sName = String(t.table_schema);
+          let sNode = schemaMap.get(sName);
+          if (!sNode) {
+            sNode = { name: sName, tables: [], views: [] };
+            schemaMap.set(sName, sNode);
+          }
+          const meta: TableMeta = {
+            name: String(t.table_name),
+            schema: sName,
+            type: String(t.table_type).includes('VIEW') ? 'view' : 'table',
+          };
+          if (meta.type === 'view') sNode.views.push(meta);
+          else sNode.tables.push(meta);
+        }
+
+        databases.push({
+          name: dbName,
+          schemas: Array.from(schemaMap.values()),
+        });
+      } catch {
+        databases.push({ name: dbName, schemas: [] });
+      }
+    }
+
+    return { databases };
+  }
+
+  async getTableStructure(
+    database: string,
+    table: string,
+    schema = 'public'
+  ): Promise<TableStructure> {
+    const pool = this.getPool(database);
+
+    const colRes = await pool.query(
+      `SELECT c.column_name,
+              c.udt_name,
+              c.data_type,
+              c.character_maximum_length,
+              c.numeric_precision,
+              c.numeric_scale,
+              c.is_nullable,
+              c.column_default,
+              EXISTS (
+                SELECT 1
+                FROM information_schema.table_constraints tc
+                JOIN information_schema.key_column_usage kcu
+                  ON tc.constraint_name = kcu.constraint_name
+                 AND tc.table_schema = kcu.table_schema
+                WHERE tc.constraint_type = 'PRIMARY KEY'
+                  AND tc.table_schema = c.table_schema
+                  AND tc.table_name = c.table_name
+                  AND kcu.column_name = c.column_name
+              ) AS is_pk
+       FROM information_schema.columns c
+       WHERE c.table_schema = $1 AND c.table_name = $2
+       ORDER BY c.ordinal_position ASC`,
+      [schema, table]
+    );
+
+    const columns: ColumnMeta[] = colRes.rows.map((r) => {
+      let colType = String(r.data_type);
+      if (r.character_maximum_length) {
+        colType = `${colType}(${r.character_maximum_length})`;
+      } else if (colType === 'numeric' && r.numeric_precision) {
+        colType = `numeric(${r.numeric_precision},${r.numeric_scale ?? 0})`;
+      }
+      const def = r.column_default === null ? null : String(r.column_default);
+      return {
+        name: String(r.column_name),
+        type: colType,
+        nullable: String(r.is_nullable) === 'YES',
+        defaultValue: def,
+        primaryKey: Boolean(r.is_pk),
+        autoIncrement: Boolean(def && def.includes('nextval(')),
+      };
+    });
+
+    const idxRes = await pool.query(
+      `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2`,
+      [schema, table]
+    );
+    const indexes: IndexMeta[] = idxRes.rows.map((r) => {
+      const def = String(r.indexdef || '');
+      const colMatch = def.match(/\(([^)]+)\)/);
+      const cols = colMatch ? colMatch[1].split(',').map((s) => s.trim().replace(/"/g, '')) : [];
+      return {
+        name: String(r.indexname),
+        columns: cols,
+        unique: /CREATE UNIQUE INDEX/i.test(def),
+        primary: String(r.indexname).endsWith('_pkey'),
+      };
+    });
+
+    const fkRes = await pool.query(
+      `SELECT tc.constraint_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col
+       FROM information_schema.table_constraints tc
+       JOIN information_schema.key_column_usage kcu
+         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+       JOIN information_schema.constraint_column_usage ccu
+         ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
+       WHERE tc.constraint_type = 'FOREIGN KEY'
+         AND tc.table_schema = $1
+         AND tc.table_name = $2`,
+      [schema, table]
+    );
+
+    const foreignKeys: ForeignKeyMeta[] = fkRes.rows.map((r) => ({
+      name: String(r.constraint_name),
+      column: String(r.column_name),
+      referencedTable: String(r.ref_table),
+      referencedColumn: String(r.ref_col),
+    }));
+
+    const colLines = columns.map((c) => {
+      const parts = [`  ${quoteIdent(c.name, 'postgresql')} ${c.type}`];
+      if (!c.nullable) parts.push('NOT NULL');
+      if (c.defaultValue) parts.push(`DEFAULT ${c.defaultValue}`);
+      return parts.join(' ');
+    });
+    const pkCols = columns.filter((c) => c.primaryKey);
+    if (pkCols.length > 0) {
+      colLines.push(
+        `  PRIMARY KEY (${pkCols.map((c) => quoteIdent(c.name, 'postgresql')).join(', ')})`
+      );
+    }
+    const ddl = `CREATE TABLE ${qualifyTable(table, 'postgresql', database, schema)} (\n${colLines.join(',\n')}\n);`;
+
+    return {
+      database,
+      schema,
+      table,
+      columns,
+      indexes,
+      foreignKeys,
+      ddl,
+    };
+  }
+
+  async getTableData(req: TableDataRequest): Promise<TableDataResponse> {
+    const pool = this.getPool(req.database);
+    const start = performance.now();
+    const schema = req.schema || 'public';
+    const target = qualifyTable(req.table, 'postgresql', req.database, schema);
+    const structure = await this.getTableStructure(req.database, req.table, schema);
+
+    const whereSql = req.whereClause?.trim() ? ` WHERE ${req.whereClause.trim()}` : '';
+    const orderSql = req.sortColumn
+      ? ` ORDER BY ${quoteIdent(req.sortColumn, 'postgresql')} ${req.sortDirection === 'DESC' ? 'DESC' : 'ASC'}`
+      : '';
+    const offset = Math.max(0, (req.page - 1) * req.pageSize);
+    const dataSql = `SELECT * FROM ${target}${whereSql}${orderSql} LIMIT ${req.pageSize} OFFSET ${offset}`;
+    if (this.readOnly) assertReadOnlySql(dataSql,'postgresql');
+
+    const countRes = await pool.query(`SELECT COUNT(*)::bigint AS total FROM ${target}${whereSql}`);
+    const totalRows = Number(countRes.rows[0]?.total ?? 0);
+    const dataRes = await pool.query(dataSql);
+
+    return {
+      columns: structure.columns,
+      rows: dataRes.rows as Record<string, unknown>[],
+      totalRows,
+      page: req.page,
+      pageSize: req.pageSize,
+      durationMs: Math.round(performance.now() - start),
+      executedSql: dataSql,
+    };
+  }
+
+  async executeQuery(sql: string, database?: string): Promise<QueryExecutionResponse> {
+    const pool = this.getPool(database);
+    const statements = splitSqlStatements(sql);
+    const results: QueryResultSet[] = [];
+    const totalStart = performance.now();
+    let hasError = false;
+
+    for (const stmtSql of statements) {
+      const start = performance.now();
+      try {
+        if (this.readOnly) assertReadOnlySql(stmtSql,'postgresql');
+        const res = await pool.query(stmtSql);
+        const durationMs = Math.round(performance.now() - start);
+        const columns = (res.fields || []).map((f) => ({ name: f.name }));
+        if (columns.length > 0) {
+          results.push({
+            sql: stmtSql,
+            columns,
+            rows: res.rows as Record<string, unknown>[],
+            rowCount: res.rows.length,
+            durationMs,
+            message: `${res.rows.length} rows returned`,
+          });
+        } else {
+          results.push({
+            sql: stmtSql,
+            columns: [],
+            rows: [],
+            rowCount: 0,
+            affectedRows: res.rowCount ?? 0,
+            durationMs,
+            message: `${res.command || 'Query'} OK (${res.rowCount ?? 0} rows affected)`,
+          });
+        }
+      } catch (err) {
+        hasError = true;
+        results.push({
+          sql: stmtSql,
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          durationMs: Math.round(performance.now() - start),
+          error: err instanceof Error ? err.message : String(err),
+        });
+        break;
+      }
+    }
+
+    return {
+      results,
+      totalDurationMs: Math.round(performance.now() - totalStart),
+      hasError,
+    };
+  }
+
+  async applyMutations(req: ApplyMutationsRequest): Promise<ApplyMutationsResult> {
+    if (this.readOnly) {
+      return {
+        success: false,
+        executedStatements: [],
+        affectedRows: 0,
+        error: 'Connection is in read-only mode.',
+      };
+    }
+    const pool = this.getPool(req.database);
+    const client = await pool.connect();
+    const statements = req.mutations.map((m) =>
+      buildMutationSql(m, req.table, 'postgresql', req.database, req.schema || 'public')
+    );
+    let affectedRows = 0;
+
+    try {
+      await client.query('BEGIN');
+      for (const s of statements) {
+        const res = await client.query(s);
+        affectedRows += res.rowCount ?? 0;
+      }
+      await client.query('COMMIT');
+      return { success: true, executedStatements: statements, affectedRows };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      return {
+        success: false,
+        executedStatements: statements,
+        affectedRows: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      client.release();
+    }
+  }
+
+  previewDDL(req: DDLChangeRequest): string[] {
+    return buildDDLStatements({
+      dialect: 'postgresql',
+      database: req.database,
+      schema: req.schema || 'public',
+      table: req.table,
+      isNewTable: req.isNewTable,
+      columns: req.columns,
+      indexes: req.indexes,
+    });
+  }
+
+  async applyDDL(
+    req: DDLChangeRequest
+  ): Promise<{ success: boolean; statements: string[]; error?: string }> {
+    if (this.readOnly) {
+      return { success: false, statements: [], error: 'Connection is in read-only mode.' };
+    }
+    const pool = this.getPool(req.database);
+    const client = await pool.connect();
+    const statements = this.previewDDL(req);
+
+    try {
+      await client.query('BEGIN');
+      for (const s of statements) {
+        await client.query(s);
+      }
+      await client.query('COMMIT');
+      return { success: true, statements };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      return {
+        success: false,
+        statements,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      client.release();
+    }
+  }
+
+  async getAllRows(
+    database: string,
+    table: string,
+    schema = 'public'
+  ): Promise<Record<string, unknown>[]> {
+    const pool = this.getPool(database);
+    const res = await pool.query(
+      `SELECT * FROM ${qualifyTable(table, 'postgresql', database, schema)}`
+    );
+    return res.rows as Record<string, unknown>[];
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@connbase/driver-postgresql",
+  "private": true,
+  "version": "2.0.0",
+  "exports": "./adapter.ts",
+  "dependencies": {
+    "pg": "^8.15.6"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.11.14"
+  }
+}

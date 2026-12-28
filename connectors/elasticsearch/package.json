@@ -1,0 +1,5 @@
+{
+  "name": "@connbase/connector-elasticsearch",
+  "private": true,
+  "version": "2.0.2"
+}

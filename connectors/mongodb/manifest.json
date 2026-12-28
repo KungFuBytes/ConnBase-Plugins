@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.mongodb",
+  "version": "2.0.1",
+  "name": "Mongo",
+  "description": "连接 MongoDB 文档数据库。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "mongodb",
+      "defaultPort": 27017,
+      "profile": {
+        "kind": "mongodb",
+        "transport": "tcp",
+        "accentColor": "#22C55E",
+        "capabilities": []
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}

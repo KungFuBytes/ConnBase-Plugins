@@ -1,0 +1,29 @@
+declare module 'sql.js/dist/sql-wasm.wasm?url&inline' {
+  const wasmUrl: string;
+  export default wasmUrl;
+}
+
+declare module 'sql.js' {
+  export interface Statement {
+    getColumnNames(): string[];
+    step(): boolean;
+    getAsObject(): Record<string, unknown>;
+    free(): boolean;
+  }
+
+  export interface Database {
+    run(sql: string): Database;
+    prepare(sql: string): Statement;
+    getRowsModified(): number;
+    export(): Uint8Array;
+    close(): void;
+  }
+
+  export interface SqlJsStatic {
+    Database: new (data?: ArrayLike<number> | Buffer | null) => Database;
+  }
+
+  export default function initSqlJs(config?: {
+    wasmBinary: Uint8Array;
+  }): Promise<SqlJsStatic>;
+}

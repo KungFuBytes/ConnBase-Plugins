@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "tool",
+  "id": "tools.binlog",
+  "version": "2.0.1",
+  "name": "Binlog 分析",
+  "description": "按对象和操作统计当前页事件数、字节数和位置。可输入库名、表名或操作名筛选。",
+  "author": "ConnBase",
+  "targets": [
+    "mysql"
+  ],
+  "permissions": [
+    "binlog:read:mysql"
+  ],
+  "extension": {
+    "runtime": {
+      "type": "binlog",
+      "entry": "index.mjs"
+    },
+    "ui": false,
+    "ai": false
+  }
+}

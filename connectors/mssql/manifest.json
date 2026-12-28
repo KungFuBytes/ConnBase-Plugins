@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "1.3",
+  "minAppVersion": "2.0.0-beta.4",
+  "kind": "connector",
+  "id": "drivers.mssql",
+  "version": "2.0.2",
+  "name": "MSSQL",
+  "description": "连接 Microsoft SQL Server。",
+  "author": "ConnBase",
+  "targets": [],
+  "permissions": [],
+  "extension": {
+    "runtime": {
+      "type": "connector",
+      "driver": "mssql",
+      "defaultPort": 1433,
+      "profile": {
+        "kind": "sql",
+        "transport": "tcp",
+        "accentColor": "#EF4444",
+        "capabilities": [],
+        "defaults": {
+          "username": "sa"
+        }
+      }
+    },
+    "ui": false,
+    "ai": false
+  }
+}
