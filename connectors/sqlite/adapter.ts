@@ -24,6 +24,8 @@ import { boundError, validateBoundSql, type BoundValue } from '../../drivers/bou
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
+import type { SqlVerifiedMerge } from '../../drivers/tableStream';
+import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
 import path from 'node:path';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlJsStatic } from 'sql.js';
 import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url&inline';
@@ -99,7 +101,7 @@ export class SqliteAdapter implements SqlAdapter {
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows,
       'sql.bound-query': this.executeBound,
-      ...(!this.readOnly && {'sql.verified-append': this.appendRows}) };
+      ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
   }
 
   async connect(): Promise<void> {
@@ -213,6 +215,65 @@ export class SqliteAdapter implements SqlAdapter {
       original.close();
     } finally { if (this.db !== db) db.close(); }
   });
+
+  private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
+    const req = mergeRequest(input, 'sqlite');
+    return this.exclusive(parent, async (original, signal) => {
+      if (this.readOnly) throw Error('只读连接不能合并。');
+      if (!this.isMemory && this.fileStamp !== this.stamp()) throw Error('SQLite 文件已更改，请重新连接。');
+      if (req.preview) {
+        requireStandalone(original);
+        if (inTransaction(original)) throw new SqliteSessionError('请先结束当前 SQL 事务。');
+      }
+      const db = req.preview ? original : await writableCopy(original);
+      try {
+        if (!req.preview) db.run('BEGIN IMMEDIATE');
+        const exists = (sql: string) => {
+          const stmt = db.prepare(sql, [req.table]);
+          try { return stmt.step(); } finally { stmt.free(); }
+        };
+        if (!exists("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? AND sql LIKE 'CREATE TABLE%'") ||
+            exists("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE")) {
+          throw Error('仅支持没有触发器的 SQLite 基表。');
+        }
+        if (req.mode !== 'skip' && exists(
+          'SELECT 1 FROM main.sqlite_master t JOIN pragma_foreign_key_list(t.name) f ' +
+          "WHERE t.type='table' AND f.[table]=? COLLATE NOCASE AND f.on_update IN ('CASCADE','SET NULL','SET DEFAULT')")) {
+          throw Error('目标表存在级联更新，无法独立合并。');
+        }
+        const columns = db.exec('PRAGMA main.table_xinfo(' + quoteIdent(req.table, 'sqlite') + ')')[0]?.values ?? [];
+        verifyFields(columns.filter(r => Number(r[5]) > 0).map(r => String(r[1])).sort(), [...req.keys].sort());
+        if (columns.some(r => r[6] !== 0) || req.fields.some(k => !columns.some(r => r[1] === k))) {
+          throw Error('目标字段已变化或存在生成列。');
+        }
+        const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+        const written = await mergeBatches('sqlite', req, produce, observe, signal, {
+          async select(sql, args) {
+            const stmt = db.prepare(sql, args.map(v => typeof v === 'boolean' ? Number(v) : v));
+            const rows: unknown[][] = [];
+            try {
+              while (stmt.step()) rows.push(stmt.get().map(v => typeof v === 'string' ? decode.decode(Buffer.from(v, 'hex')) : v));
+              return rows;
+            } finally { stmt.free(); }
+          },
+          async write(sql, args) {
+            if (req.preview) throw Error('预览不能写入。');
+            db.run(sql, args.map(v => typeof v === 'boolean' ? Number(v) : v));
+            return db.getRowsModified();
+          },
+        });
+        signal.throwIfAborted();
+        if (req.preview || !written) return;
+        db.run('COMMIT');
+        this.saveToDisk(db);
+        this.db = db;
+        original.close();
+      } finally {
+        // Dropping a private copy rolls back the entire table, including earlier batches.
+        if (db !== original && this.db !== db) db.close();
+      }
+    });
+  };
 
   private queryRows(sql: string): { columns: string[]; rows: Record<string, unknown>[] } {
     const db = this.ensureDb();

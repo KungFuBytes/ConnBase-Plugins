@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.kingbase",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "name": "人大金仓",
   "description": "连接人大金仓 KingbaseES 数据库。",
   "author": "ConnBase",

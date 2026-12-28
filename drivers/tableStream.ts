@@ -11,6 +11,18 @@ export type SqlVerifiedAppend = (
   req: SqlAppendRequest, produce: (push: SqlPush) => Promise<void>, signal: AbortSignal
 ) => Promise<void>;
 
+export type SqlMergeMode = 'skip' | 'update' | 'upsert';
+export type SqlMergeObservation = {
+  action: 'insert' | 'update' | 'skip' | 'unchanged';
+  before: Record<string, unknown> | null;
+};
+export type SqlVerifiedMerge = (
+  req: SqlAppendRequest & { mode: SqlMergeMode; preview: boolean },
+  produce: (push: SqlPush) => Promise<void>,
+  observe: (entries: SqlMergeObservation[]) => Promise<void>,
+  signal: AbortSignal,
+) => Promise<void>;
+
 type Engine = 'mysql' | 'postgresql' | 'sqlite';
 type Cell = string | number | boolean | null;
 

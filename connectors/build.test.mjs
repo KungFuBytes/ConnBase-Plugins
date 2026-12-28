@@ -33,6 +33,17 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       typeof db.capabilities?.['sql.manual-transaction'] === 'function');
     assert.equal(runtime.profile.capabilities.includes('sql.bound-query'),
       typeof db.capabilities?.['sql.bound-query'] === 'function');
+    const canMerge = ['mysql','postgresql','sqlite'].includes(entry.name);
+    assert.equal(runtime.profile.capabilities.includes('sql.verified-merge'), canMerge);
+    assert.equal(typeof db.capabilities?.['sql.verified-merge'] === 'function', canMerge);
+    if (canMerge) {
+      const read = mod.exports.createAdapter({
+        type: entry.name, readOnly: true, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
+      }, '127.0.0.1', runtime.defaultPort, false);
+      assert.equal(read.capabilities['sql.verified-merge'], undefined);
+      assert.equal(typeof db.capabilities['sql.verified-append'], 'function');
+      assert.notEqual(db.capabilities['sql.verified-append'], db.capabilities['sql.verified-merge']);
+    }
     if (['mysql','oceanbase','postgresql','kingbase','opengauss','sqlite','mssql'].includes(entry.name)) {
       const bound = db.capabilities['sql.bound-query'];
       assert.equal(typeof bound, 'function');

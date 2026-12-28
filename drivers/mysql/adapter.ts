@@ -27,6 +27,8 @@ import { ManualSessions } from '../manualTransaction';
 import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { createConnection } from 'mysql2';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
+import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
+import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -60,6 +62,7 @@ export class MysqlAdapter implements SqlAdapter {
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
+      ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -318,7 +321,22 @@ export class MysqlAdapter implements SqlAdapter {
     }
   });
 
-  private appendRows: SqlVerifiedAppend = (req,produce,parent) => withCancellation(this.running,parent,async signal => {
+  private appendRows: SqlVerifiedAppend = (req, produce, parent) =>
+    this.transferTarget(req, produce, parent);
+
+  private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
+    if (this.config.type !== 'mysql') throw Error('当前连接不能合并。');
+    const req = mergeRequest(input, 'mysql');
+    await this.transferTarget(req, produce, parent, { req, observe });
+  };
+
+  private transferTarget(req: SqlAppendRequest, produce: Parameters<SqlVerifiedAppend>[1], parent: AbortSignal,
+    merge?: { req: Parameters<SqlVerifiedMerge>[0]; observe: Parameters<SqlVerifiedMerge>[2] }) {
+    return withCancellation(this.running, parent, signal => this.runTransfer(req, produce, signal, merge));
+  }
+
+  private async runTransfer(req: SqlAppendRequest, produce: Parameters<SqlVerifiedAppend>[1], signal: AbortSignal,
+    merge?: { req: Parameters<SqlVerifiedMerge>[0]; observe: Parameters<SqlVerifiedMerge>[2] }) {
     this.ensurePool();
     if (this.readOnly) throw Error('只读连接不能写入。');
     const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false,jsonStrings:true});
@@ -330,7 +348,9 @@ export class MysqlAdapter implements SqlAdapter {
     try {
       signal.throwIfAborted();
       const target = qualifyTable(req.table,'mysql',req.database);
-      await db.beginTransaction();
+      if (merge && !merge.req.preview) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      if (merge?.req.preview) await db.query('START TRANSACTION READ ONLY');
+      else await db.beginTransaction();
       await db.query('SELECT 1 FROM '+target+' LIMIT 0');
       const [meta] = await db.execute<RowDataPacket[]>(
         'SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
@@ -338,23 +358,31 @@ export class MysqlAdapter implements SqlAdapter {
       if (meta.length !== 1 || meta[0].ENGINE !== 'InnoDB' || meta[0].TABLE_TYPE !== 'BASE TABLE') {
         throw Error('仅支持 InnoDB 基表。');
       }
+      if (merge) await this.verifyMergeTarget(db, req);
       const [triggers] = await db.execute<RowDataPacket[]>(
         'SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',
         [req.database,req.table]);
       if (triggers.length) throw Error('不支持带触发器的目标表。');
       const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
-      verifyFields(indexes.filter(r => r.Key_name === 'PRIMARY').map(r => String(r.Column_name)).sort(),[...req.keys].sort());
-      await produce(verifiedBatches('mysql',req,async (sql,args) => {
+      const primary = indexes.filter(r => r.Key_name === 'PRIMARY');
+      if (merge && primary.some(r => !r.Column_name || r.Sub_part != null)) throw Error('不支持前缀或表达式主键。');
+      verifyFields(primary.map(r => String(r.Column_name)).sort(),[...req.keys].sort());
+      const write: Parameters<typeof verifiedBatches>[2] = async (sql,args) => {
+        if (merge?.req.preview) throw Error('预览不能写入。');
         const [res] = await db.execute<ResultSetHeader>({sql,timeout:30000},args);
         if (res.warningStatus || !(res.serverStatus & 1)) throw Error('服务端返回警告或事务已结束。');
         return res.affectedRows;
-      },async (sql,args) => {
+      };
+      const select: Parameters<typeof verifiedBatches>[3] = async (sql,args) => {
         const [rows] = await db.execute<RowDataPacket[][]>({sql,rowsAsArray:true,timeout:30000},args);
         return rows;
-      },signal));
+      };
+      if (merge) await mergeBatches('mysql', merge.req, produce, merge.observe, signal, { write, select });
+      else await produce(verifiedBatches('mysql', req, write, select, signal));
       signal.throwIfAborted();
       if (lost) throw Error('目标会话意外断开。');
       signal.removeEventListener('abort',cancel);
+      if (merge?.req.preview) { await db.rollback(); return; }
       try { await db.query({sql:'COMMIT',timeout:15000}); }
       catch { throw Error('提交结果未知，请先核对目标表。'); }
     } catch (error) {
@@ -364,7 +392,28 @@ export class MysqlAdapter implements SqlAdapter {
       signal.removeEventListener('abort',cancel);
       db.destroy();
     }
-  });
+  }
+
+  private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {
+    // An empty TRIGGERS result is not proof if the account cannot see this table's triggers.
+    const [rights] = await db.execute<RowDataPacket[]>(
+      "WITH principals(grantee) AS (SELECT CONCAT(QUOTE(LEFT(CURRENT_USER(),CHAR_LENGTH(CURRENT_USER())-" +
+      "CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))-1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))) " +
+      "UNION ALL SELECT CONCAT(QUOTE(ROLE_NAME),'@',QUOTE(ROLE_HOST)) FROM information_schema.ENABLED_ROLES), " +
+      "rights_list AS (SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' " +
+      "UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? " +
+      "UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?) " +
+      'SELECT 1 FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
+      [req.database, req.database, req.table]);
+    if (!rights.length) throw Error('无法核对目标表触发器，请确认当前账号或已启用角色具有 TRIGGER 权限。');
+    const [effects] = await db.execute<RowDataPacket[]>(
+      "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? " +
+      "AND (GENERATION_EXPRESSION<>'' OR LOWER(EXTRA) LIKE '%on update%') " +
+      "UNION ALL SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS " +
+      "WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? AND UPDATE_RULE IN ('CASCADE','SET NULL','SET DEFAULT') LIMIT 1",
+      [req.database, req.table, req.database, req.table]);
+    if (effects.length) throw Error('目标表存在自动更新、生成列或级联更新，无法独立合并。');
+  }
 
   private async interrupt(threadId:number) {
     if(!this.controlOptions || !Number.isSafeInteger(threadId) || threadId<=0) throw new Error('当前查询没有可取消的会话。');
