@@ -25,6 +25,8 @@ import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
 import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
+import { createRequest, type SqlSchemaCreate } from '../../drivers/schemaCreate';
+import { createSqlite } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../../drivers/catalogSearch';
 import { sqliteCatalog, visibleObjects } from './catalog';
 import path from 'node:path';
@@ -109,7 +111,8 @@ export class SqliteAdapter implements SqlAdapter {
     this.isMemory = this.filePath === ':memory:';
     this.readOnly = Boolean(config.readOnly);
     this.capabilities = { 'sql.safe-mutations': true, 'sql.stream-rows': this.streamRows, 'sql.committed-stream': true,
-      ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
+      ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession, 'sql.schema-create': this.schemaCreate,
+        'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
   }
@@ -229,9 +232,9 @@ export class SqliteAdapter implements SqlAdapter {
 
   // sql.js export reopens a database. Never export a preview or a no-op, and publish
   // a modified copy only after all of the caller's verification and file checks pass.
-  private async structureWork(database: string, parent: AbortSignal,
-    work: (current: () => SqlJsDatabase, write: (sql: string) => void, signal: AbortSignal) => Promise<void>) {
-    await this.exclusive(parent, async (original, signal) => {
+  private async structureWork<T>(database: string, parent: AbortSignal,
+    work: (current: () => SqlJsDatabase, write: (sql: string) => void, signal: AbortSignal) => Promise<T>) {
+    return this.exclusive(parent, async (original, signal) => {
       this.checkStructureSession(original, database);
       const SQL = await loadSqlJs();
       let db = original;
@@ -247,31 +250,44 @@ export class SqliteAdapter implements SqlAdapter {
         try { statement.step(); } finally { statement.free(); }
       };
       try {
-        await work(() => db, write, signal);
+        const result = await work(() => db, write, signal);
         signal.throwIfAborted();
         this.verifyFileStamp();
-        if (db === original) return;
+        if (db === original) return result;
         db.run('COMMIT');
         this.saveToDisk(db);
         this.db = db;
-        original.close();
+        try { original.close(); }
+        catch { throw new SqliteSessionError('提交结果未知，请先核对目标表。'); }
+        return result;
       } finally {
         if (db !== original && this.db !== db) db.close();
       }
     });
   }
 
+  // Same-path atomic saves preserve the database identity for sibling plans.
+  // Independent memory databases must never share an identity.
+  private schemaStorage(): string {
+    if (this.isMemory) return this.instanceId;
+    try {
+      const storage = fs.realpathSync.native(this.filePath);
+      return process.platform === 'win32' ? storage.toLowerCase() : storage;
+    } catch { throw Error('无法确认 SQLite 主库文件。'); }
+  }
+
+  private schemaCreate: SqlSchemaCreate = async (input, parent) => {
+    const req = createRequest('sqlite', input, this.readOnly);
+    return this.structureWork(req.database, parent, async (current, write, signal) => {
+      signal.throwIfAborted();
+      return createSqlite(req, this.schemaStorage(), current, write);
+    });
+  };
+
   private schemaSession: SqlSchemaSession = async (input, work, parent) => {
     const req = schemaRequest('sqlite', input, this.readOnly);
     await this.structureWork(req.database, parent, async (current, write, signal) => {
-      // Keep identity stable through a successful same-path atomic replacement.
-      // Independent in-memory connections always represent different databases.
-      let storage: string = this.instanceId;
-      if (!this.isMemory) {
-        try { storage = fs.realpathSync.native(this.filePath); }
-        catch { throw Error('无法确认 SQLite 主库文件。'); }
-        if (process.platform === 'win32') storage = storage.toLowerCase();
-      }
+      const storage = this.schemaStorage();
       const inspect = () => {
         this.verifyFileStamp();
         return inspectSqlite(current(), req.database, req.table, true, storage);

@@ -1,7 +1,7 @@
 {
   "name": "@connbase/connector-opengauss",
   "private": true,
-  "version": "2.0.11",
+  "version": "2.0.12",
   "dependencies": {
     "@connbase/driver-postgresql": "workspace:*"
   }

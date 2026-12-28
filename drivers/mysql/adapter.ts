@@ -31,6 +31,8 @@ import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { mysqlSchemaSession } from './schemaSession';
+import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
+import { mysqlSchemaCreate } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
 import { mysqlCatalog } from './catalog';
 import net from 'node:net';
@@ -65,7 +67,8 @@ export class MysqlAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
-      ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
+      ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession, 'sql.schema-create': this.schemaCreate,
+        'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -335,6 +338,16 @@ export class MysqlAdapter implements SqlAdapter {
       db.destroy();
     }
   });
+
+  private schemaCreate: SqlSchemaCreate = async (input,parent) => {
+    const req=createRequest('mysql',input,this.readOnly);
+    this.ensurePool();
+    const options=this.controlOptions;
+    if (this.config.type!=='mysql' || !options || (options.database && options.database!==req.database)) {
+      throw Error('当前连接不支持该数据库的建表操作。');
+    }
+    return withCancellation(this.running,parent,signal=>mysqlSchemaCreate(options,req,signal));
+  };
 
   private schemaSession: SqlSchemaSession = async (input, work, parent) => {
     const req = schemaRequest('mysql', input, this.readOnly);

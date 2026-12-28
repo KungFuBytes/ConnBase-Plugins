@@ -29,6 +29,8 @@ import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { lockedSchemaWork, runDesignerDDL, designerStatements } from './schemaSession';
+import { createRequest, type CreateResult, type SqlSchemaCreate } from '../schemaCreate';
+import { postgresCreate } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
 import { postgresCatalog } from './catalog';
 import { Client, Pool, types, type PoolConfig } from 'pg';
@@ -71,7 +73,8 @@ export class PostgresAdapter implements SqlAdapter {
       'sql.bound-query': (sql: string, values: BoundValue[], database?: string, signal?: AbortSignal) =>
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
-      ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession, 'sql.catalog-search': this.catalogSearch }),
+      ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession,
+        'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
@@ -120,6 +123,24 @@ export class PostgresAdapter implements SqlAdapter {
     const req = schemaRequest('postgresql', input, this.readOnly);
     await this.transactionSession(req.database, parent, !req.write,
       (db, signal) => lockedSchemaWork(db, req, work, signal));
+  };
+
+  private schemaCreate: SqlSchemaCreate = async (input, parent) => {
+    const req = createRequest('postgresql', input, this.readOnly);
+    if ((this.config.database && req.database !== this.config.database) || /^(pg_|information_schema$)/i.test(req.schema!)) {
+      throw Error('请选择当前 PostgreSQL 连接中的用户 Schema。');
+    }
+    let result: CreateResult | undefined;
+    try {
+      await this.transactionSession(req.database, parent, req.action !== 'create', async (db, signal) => {
+        result = await postgresCreate(db, req, signal);
+      });
+      return result!;
+    } catch (error) {
+      if (error instanceof Error && error.message === '提交结果未知，请先核对目标表。') throw error;
+      parent.throwIfAborted();
+      throw Error('无法核实或创建 PostgreSQL 空表，请检查权限、名称冲突及表定义。');
+    }
   };
 
   private streamRows: SqlRowStream = (req,push,parent) => this.transactionSession(req.database,parent,true,async (db,signal) => {

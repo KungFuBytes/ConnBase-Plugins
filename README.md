@@ -61,6 +61,13 @@ MySQL、OceanBase、PostgreSQL、人大金仓、openGauss、SQLite 和 MSSQL 声
 
 SQLite 在执行前和分批返回行时响应取消，无法打断正在运行的单次同步 `step()`。SQLite 的独立写入需要先结束 SQL 事务并清理临时对象、附加库。SQL 编辑器在存在临时对象或附加库时保留内存中的会话并提示文件尚未保存。
 
+### 按来源创建空表
+
+开发版 MySQL 2.1.12、PostgreSQL 2.0.12 和 SQLite 2.0.12 实现 `sql.schema-create`。先在来源读取完整受检定义，再在目标核实名称可用、生成限定库表的建表语句。创建时重新核实并回读列序、主键顺序和零行结果。新表不复制数据。仅支持能准确复现的普通列和可选主键，额外索引、默认值、外键、触发器和无法核实的定义会停止预览。
+
+- MySQL 只处理 InnoDB。保留表级字符集和排序规则，检查库级目录可见性及权限。无法确认[隐形主键](https://dev.mysql.com/doc/refman/8.4/en/create-table-gipks.html)可见或[部分撤权](https://dev.mysql.com/doc/refman/8.4/en/partial-revokes.html)未启用时停止。DDL 可能已提交，遇到结果未知应先回读，不能直接重试。
+- PostgreSQL 在独立事务中复核目标 Schema、表、类型及主键索引名称。SQLite 限定 `main`，在副本上应用后复核再发布，已有外键引用目标名时拒绝创建。
+
 ## 维护者发布
 
 1. 从测试通过并已合并的 main 取出发布提交。运行 pnpm changes 上次发布提交 HEAD 确定发布范围。首次可用 pnpm changes --all。正常情况下只发布有变化的插件。
