@@ -1,10 +1,10 @@
 import type { Database } from 'sql.js';
 import { quoteIdent } from '../../sdk/driver';
-import { createStatement, type CreateDefinition, type CreateRequest, type CreateResult } from '../../drivers/schemaCreate';
+import { createStatements, type CreateDefinition, type CreateRequest, type CreateResult } from '../../drivers/schemaCreate';
 import { schemaDigest } from '../../drivers/schemaSession';
 import { inspectSqlite } from './schemaSession';
 
-const unsupported = '仅支持普通 SQLite 基表，可包含完整主键，不能包含其他约束、索引、触发器或表选项。';
+const unsupported = '仅支持带有可选主键和普通非唯一索引的 SQLite 基表，不能包含其他约束、触发器或表选项。';
 
 function exists(db: Database, sql: string, table: string) {
   const stmt = db.prepare(sql, [table]);
@@ -83,19 +83,28 @@ function plainDdl(ddl: string, table: string, { columns, primaryKey }: CreateDef
 }
 
 function source(db: Database, req: CreateRequest, storage: string) {
-  const { structure, identity, revision } = inspectSqlite(db, req.database, req.table, true, storage);
+  const { structure, identity, revision, addableIndexes } = inspectSqlite(db, req.database, req.table, true, storage);
   const { indexes, columns, foreignKeys, ddl } = structure;
-  if (indexes.some(i => !i.primary) || foreignKeys.length || columns.some(c => c.defaultValue !== null) ||
+  const ordinary = indexes.filter(i => !i.primary);
+  if (ordinary.some(i => i.unique || !addableIndexes.includes(i.name)) || foreignKeys.length ||
+      columns.some(c => c.defaultValue !== null) ||
       exists(db, "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE", req.table)) {
     throw Error(unsupported);
   }
   // An INTEGER PRIMARY KEY alias for rowid has no backing index. All other PK
   // orders come from index_xinfo, not from the table's column order.
+  const primary = indexes.find(i => i.primary);
+  const keys = columns.filter(c => c.primaryKey);
+  if (primary ? !primary.unique || primary.columns.length !== keys.length ||
+      !keys.every(c => primary.columns.includes(c.name)) :
+      keys.length && (keys.length !== 1 || keys[0].type.toUpperCase() !== 'INTEGER')) throw Error(unsupported);
   const definition: CreateDefinition = {
     columns: columns.map(({ name, type, nullable }) => ({ name, type, nullable })),
-    primaryKey: indexes[0]?.columns ?? columns.filter(c => c.primaryKey).map(c => c.name),
+    primaryKey: primary?.columns ?? keys.map(c => c.name),
+    // inspectSqlite sorts index names by JS code units and key parts by seqno.
+    indexes: ordinary.map(({ name, columns }) => ({ name, columns })),
   };
-  createStatement('sqlite', req, definition);
+  createStatements('sqlite', req, definition);
   plainDdl(ddl, req.table, definition);
   return { kind: 'source' as const, identity, revision, definition };
 }
@@ -103,18 +112,28 @@ function source(db: Database, req: CreateRequest, storage: string) {
 export function createSqlite(req: CreateRequest, storage: string, current: () => Database,
   write: (sql: string) => void): CreateResult {
   if (req.action === 'source') return source(current(), req, storage);
-  if (exists(current(), 'SELECT 1 FROM main.sqlite_schema WHERE name=? COLLATE NOCASE', req.table)) {
+  const { sql, indexSql } = createStatements('sqlite', req, req.definition);
+  const occupied = (name: string) => exists(current(), 'SELECT 1 FROM main.sqlite_schema WHERE name=? COLLATE NOCASE', name);
+  if (occupied(req.table)) {
     throw Error('SQLite 主库中已有同名对象，不能创建表。');
   }
+  if (req.definition.indexes.some(index => occupied(index.name))) {
+    throw Error('SQLite 主库中已有同名对象，不能创建索引。');
+  }
   checkIncomingKeys(current(), req.table);
-  const sql = createStatement('sqlite', req, req.definition);
-  const identity = schemaDigest('sqlite', 'missing', storage, req.database, req.table, sql);
-  if (req.action === 'probe') return { kind: 'missing', identity, sql };
-  if (identity !== req.expected || sql !== req.sql) throw Error('SQLite 建表范围或语句已变化，请重新预览。');
+  const identity = schemaDigest('sqlite', 'missing', storage, req.database, req.table, sql, indexSql);
+  if (req.action === 'probe') return { kind: 'missing', identity, sql, indexSql };
+  if (identity !== req.expected || sql !== req.sql || JSON.stringify(req.indexSql) !== JSON.stringify(indexSql)) {
+    throw Error('SQLite 建表范围或语句已变化，请重新预览。');
+  }
+  // structureWork executes these on one private copy and publishes only after verification.
   write(sql);
+  for (const statement of indexSql) write(statement);
   const actual = source(current(), req, storage);
+  const observed = createStatements('sqlite', req, actual.definition);
   const count = current().exec('SELECT count(*) FROM main.' + quoteIdent(req.table, 'sqlite'));
-  if (createStatement('sqlite', req, actual.definition) !== sql || count[0]?.values[0]?.[0] !== 0) {
+  if (observed.sql !== sql || JSON.stringify(observed.indexSql) !== JSON.stringify(indexSql) ||
+      count[0]?.values[0]?.[0] !== 0) {
     throw Error('新建 SQLite 表的结构或行数不符，未提交。');
   }
   return { kind: 'created', identity: actual.identity, definition: actual.definition, rows: 0 };

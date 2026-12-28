@@ -17,7 +17,10 @@ const signal = new AbortController().signal;
 const simple: CreateDefinition = { columns: [
   { name: 'id', type: 'INTEGER', nullable: true },
   { name: 'label', type: 'TEXT', nullable: true },
-], primaryKey: ['id'] };
+], primaryKey: ['id'], indexes: [] };
+const indexed: CreateDefinition = { ...simple, indexes: [
+  { name: 'Z_label', columns: ['label'] }, { name: 'a_composite', columns: ['label', 'id'] },
+] };
 
 async function fixture(filePath = ':memory:', readOnly = false) {
   const adapter = new SqliteAdapter({ type: 'sqlite', filePath, readOnly } as ConnectionConfig);
@@ -30,12 +33,47 @@ async function fixture(filePath = ':memory:', readOnly = false) {
     const target = { database: 'main', table, definition };
     const result = await create({ action: 'probe', ...target }, signal);
     if (result.kind !== 'missing') throw Error('Missing probe result');
-    return { action: 'create' as const, ...target, expected: result.identity, sql: result.sql };
+    return { action: 'create' as const, ...target, expected: result.identity, sql: result.sql, indexSql: result.indexSql };
   }
   return { adapter, native, source, plan, session, create, close: () => adapter.disconnect() };
 }
 
 describe('SQLite missing table deployment', () => {
+  it('copies only empty tables and ordered non-unique indexes, independently of physical primary indexes', async () => {
+    const src = await fixture(), dst = await fixture();
+    try {
+      src.native().run(`CREATE TABLE goods(id INTEGER PRIMARY KEY,label TEXT);
+        CREATE INDEX a_composite ON goods(label,id);
+        CREATE INDEX Z_label ON goods(label);
+        INSERT INTO goods VALUES (4,'source');
+        CREATE TABLE items(tenant INTEGER NOT NULL, seq INTEGER NOT NULL, note TEXT, PRIMARY KEY(seq,tenant));
+        CREATE INDEX a_note ON items(note,tenant);
+        CREATE TABLE raw(code TEXT);
+        CREATE INDEX ix_code ON raw(code)`);
+      const source = await src.source('goods');
+      if (source.kind !== 'source') throw Error('Missing source');
+      expect(source.definition).toEqual(indexed);
+      const plan = await dst.plan('products', source.definition);
+      expect(plan.indexSql).toEqual([
+        'CREATE INDEX main."Z_label" ON "products" ("label")',
+        'CREATE INDEX main."a_composite" ON "products" ("label", "id")',
+      ]);
+      expect(await dst.create(plan, signal)).toMatchObject({ kind: 'created', rows: 0, definition: indexed });
+      expect(dst.native().exec('SELECT * FROM products')).toEqual([]);
+      dst.native().run("INSERT INTO products(label) VALUES ('duplicate'), ('duplicate')");
+      expect(dst.native().exec('SELECT id FROM products INDEXED BY Z_label ORDER BY id')[0].values).toEqual([[1],[2]]);
+      expect(src.native().exec('SELECT * FROM goods')[0].values).toEqual([[4,'source']]);
+      for (const [name, keys] of [['items',['seq','tenant']],['raw',[]]] as const) {
+        const actual = await src.source(name);
+        if (actual.kind !== 'source') throw Error('Missing source');
+        expect(actual.definition.primaryKey).toEqual(keys);
+        expect(actual.definition.indexes).toHaveLength(1);
+        const target = await dst.plan(name, actual.definition);
+        expect(await dst.create(target,signal)).toMatchObject({ definition: actual.definition, rows: 0 });
+      }
+    } finally { await src.close(); await dst.close(); }
+  });
+
   it('round-trips an integer rowid, ordered composite PK and no PK without copying rows', async () => {
     const db = await fixture();
     try {
@@ -54,6 +92,7 @@ describe('SQLite missing table deployment', () => {
           expect(source).toMatchObject({ identity: snapshot.identity, revision: snapshot.revision });
         }, signal);
         const request = await db.plan(table + '_copy', source.definition);
+        expect(request.indexSql).toEqual([]);
         expect(request.sql).toMatch(/^CREATE TABLE main\."/);
         expect(request.sql).not.toContain(';');
         expect(request.expected).toMatch(/^[a-f0-9]{64}$/);
@@ -85,15 +124,108 @@ describe('SQLite missing table deployment', () => {
       db.native().run(`CREATE TABLE a(v TEXT); CREATE INDEX spare ON a(v);
         CREATE TABLE b(v TEXT); CREATE TRIGGER hook AFTER INSERT ON b BEGIN SELECT 1; END;
         CREATE VIEW c AS SELECT * FROM b`);
-      for (const name of ['a','b','c','missing']) await expect(db.source(name)).rejects.toThrow();
+      for (const name of ['b','c','missing']) await expect(db.source(name)).rejects.toThrow();
       for (const name of ['A','B','C','Spare','Hook']) await expect(db.plan(name)).rejects.toThrow();
     } finally { await db.close(); }
+  });
+
+  it('rejects the whole source when even one index has semantics the generator cannot preserve', async () => {
+    const db = await fixture();
+    try {
+      db.native().run('CREATE TABLE detail(id INTEGER PRIMARY KEY, code TEXT); CREATE INDEX valid ON detail(id,code)');
+      for (const sql of [
+        'CREATE UNIQUE INDEX blocked ON detail(code)',
+        'CREATE INDEX blocked ON detail(code) WHERE code IS NOT NULL',
+        'CREATE INDEX blocked ON detail(lower(code))',
+        'CREATE INDEX blocked ON detail(code COLLATE NOCASE)',
+        'CREATE INDEX blocked ON detail(code,id DESC)',
+        'CREATE INDEX blocked ON detail(code,code)',
+      ]) {
+        db.native().run(sql);
+        await expect(db.source('detail')).rejects.toThrow(/普通非唯一索引/);
+        db.native().run('DROP INDEX blocked');
+      }
+      expect(await db.source('detail')).toMatchObject({ definition: {
+        primaryKey: ['id'], indexes: [{ name: 'valid', columns: ['id', 'code'] }],
+      } });
+    } finally { await db.close(); }
+  });
+
+  it('binds each index statement and rechecks main namespace collisions before staging a copy', async () => {
+    const db = await fixture();
+    try {
+      const original = db.native();
+      const staged = vi.spyOn(original, 'export');
+      try {
+        const plan = await db.plan('target', indexed);
+        const plain = await db.plan('target');
+        const changed = await db.plan('target', { ...indexed, indexes: [
+          indexed.indexes[0], { name: 'a_composite', columns: ['id','label'] },
+        ] });
+        expect(changed.sql).toBe(plan.sql);
+        expect(changed.expected).not.toBe(plan.expected);
+        expect(plain.expected).not.toBe(plan.expected);
+        await expect(db.create({ ...changed, expected: plan.expected }, signal)).rejects.toThrow();
+        await expect(db.create({ ...plain, expected: plan.expected }, signal)).rejects.toThrow();
+        await expect(db.create({ ...plan, indexSql: plan.indexSql.slice().reverse() }, signal)).rejects.toThrow();
+        original.run('CREATE TABLE owner(id INTEGER PRIMARY KEY)');
+        for (const [sql, type] of [
+          ['CREATE INDEX A_COMPOSITE ON owner(id)', 'INDEX'],
+          ['CREATE TABLE A_COMPOSITE(v TEXT)', 'TABLE'],
+          ['CREATE VIEW A_COMPOSITE AS SELECT * FROM owner', 'VIEW'],
+          ['CREATE TRIGGER A_COMPOSITE AFTER INSERT ON owner BEGIN SELECT 1; END', 'TRIGGER'],
+        ]) {
+          original.run(sql);
+          await expect(db.plan('target', indexed)).rejects.toThrow(/索引/);
+          await expect(db.create(plan, signal)).rejects.toThrow(/索引/);
+          original.run('DROP ' + type + ' A_COMPOSITE');
+        }
+        expect(staged).not.toHaveBeenCalled();
+      } finally { staged.mockRestore(); }
+    } finally { await db.close(); }
+  });
+
+  it('never publishes a partial table or a misordered index after the second index fails verification', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'connbase-create-index-'));
+    const file = join(dir, 'test.sqlite');
+    const db = await fixture(file);
+    try {
+      const plan = await db.plan('target', indexed);
+      const before = await readFile(file);
+      const original = db.native();
+      const proto = Object.getPrototypeOf(original) as import('sql.js').Database;
+      const prepare = proto.prepare;
+      for (const failure of ['second', 'changed']) {
+        let firstApplied = false;
+        const inject = vi.spyOn(proto, 'prepare').mockImplementation(function(this: typeof original, sql, params) {
+          if (this !== original && sql === plan.indexSql[1]) {
+            firstApplied = this.exec("SELECT count(*) FROM main.sqlite_schema WHERE name='Z_label'")[0].values[0][0] === 1;
+            if (failure === 'second') throw Error('second index failed');
+            return prepare.call(this, 'CREATE INDEX main.a_composite ON target(id,label)');
+          }
+          return prepare.call(this, sql, params);
+        });
+        try {
+          await expect(db.create(plan, signal)).rejects.toThrow(failure === 'second' ? /second index/ : /结构或行数/);
+        } finally { inject.mockRestore(); }
+        expect(firstApplied).toBe(true);
+        expect(db.native()).toBe(original);
+        expect(await readFile(file)).toEqual(before);
+        expect(await db.plan('target', indexed)).toEqual(plan);
+      }
+      await db.create(plan, signal);
+      const fresh = await fixture(file, true);
+      try {
+        expect(await fresh.source('target')).toMatchObject({ definition: indexed });
+        expect(fresh.native().exec('SELECT * FROM target')).toEqual([]);
+      } finally { await fresh.close(); }
+    } finally { await db.close(); await unlink(file); await rmdir(dir); }
   });
 
   it('rechecks incoming references from empty children before creating a missing parent', async () => {
     const db = await fixture();
     try {
-      const definition = { columns: [{ name: 'sku', type: 'INTEGER', nullable: true }], primaryKey: ['sku'] };
+      const definition = { columns: [{ name: 'sku', type: 'INTEGER', nullable: true }], primaryKey: ['sku'], indexes: [] };
       const plan = await db.plan('parent', definition);
       db.native().run('PRAGMA foreign_keys=OFF; CREATE TABLE "child""one"(parent_id INTEGER REFERENCES PaReNt(id))');
       const spy = vi.spyOn(db.native(), 'export');

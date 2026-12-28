@@ -4,16 +4,17 @@ import {schemaName,schemaType,schemaRequest} from './schemaSession';
 export type CreateDefinition = {
   columns: {name:string;type:string;nullable:boolean}[];
   primaryKey:string[];
+  indexes:{name:string;columns:string[]}[];
   mysql?:{charset:string;collation:string};
 };
 export type CreateRequest = {database:string;schema?:string;table:string} & (
   | {action:'source'}
   | {action:'probe';definition:CreateDefinition}
-  | {action:'create';definition:CreateDefinition;expected:string;sql:string}
+  | {action:'create';definition:CreateDefinition;expected:string;sql:string;indexSql:string[]}
 );
 export type CreateResult =
   | {kind:'source';identity:string;revision:string;definition:CreateDefinition}
-  | {kind:'missing';identity:string;sql:string}
+  | {kind:'missing';identity:string;sql:string;indexSql:string[]}
   | {kind:'created';identity:string;definition:CreateDefinition;rows:0};
 export type SqlSchemaCreate=(input:CreateRequest,signal:AbortSignal)=>Promise<CreateResult>;
 
@@ -31,15 +32,16 @@ function array(list:unknown[],limit:number) {
     Array.from(list).every((_,i)=>Object.hasOwn(list,i)));
 }
 
-export function createStatement(engine:Engine,target:Target,definition:CreateDefinition) {
+export function createStatements(engine:Engine,target:Target,definition:CreateDefinition) {
   const {database,schema,table}=target;
   const mysql=engine==='mysql', pg=engine==='postgresql';
   requireValid(schemaName(engine,table) && (engine==='sqlite' ? !/^sqlite_/i.test(table) : schemaName(engine,database)) &&
     (pg ? !!schema && schemaName(engine,schema) : schema===undefined));
-  shape(definition,mysql ? ['columns','primaryKey','mysql'] : ['columns','primaryKey']);
-  const {columns,primaryKey}=definition;
+  shape(definition,mysql ? ['columns','primaryKey','indexes','mysql'] : ['columns','primaryKey','indexes']);
+  const {columns,primaryKey,indexes}=definition;
   array(columns,512);
   array(primaryKey,mysql?16:32);
+  array(indexes,32);
   const quote=(name:string)=>quoteIdent(name,engine);
   const names=new Set<string>();
   const terms=columns.map(c=>{
@@ -52,6 +54,25 @@ export function createStatement(engine:Engine,target:Target,definition:CreateDef
     primaryKey.every(k=>columns.some(c=>c.name===k && (engine==='sqlite'||!c.nullable))));
   if (primaryKey.length) terms.push('PRIMARY KEY ('+primaryKey.map(quote).join(', ')+')');
   const qualified=engine==='sqlite'?'main.'+quote(table):qualifyTable(table,engine,database,schema);
+  const indexSql:string[]=[];
+  const normalized=(value:string)=>pg?value:value.toLowerCase();
+  const reserved=new Set(mysql?['primary']:[normalized(table)]);
+  if (pg && primaryKey.length) reserved.add(table+'_pkey');
+  // Normalize the order of independent indexes. The order of each index's
+  // own key columns is part of its meaning and must be preserved exactly.
+  for(const [i,index] of indexes.entries()) {
+    shape(index,['name','columns']);
+    const {name,columns:fields}=index;
+    array(fields,mysql?16:32);
+    requireValid(schemaName(engine,name) && !reserved.has(normalized(name)) &&
+      (i===0 || indexes[i-1].name<name) && !(engine==='sqlite' && /^sqlite_/i.test(name)) &&
+      fields.length>0 && new Set(fields).size===fields.length &&
+      fields.every(field=>columns.some(c=>c.name===field)));
+    reserved.add(normalized(name));
+    const keys=' ('+fields.map(quote).join(', ')+')';
+    if(mysql) terms.push('KEY '+quote(name)+keys);
+    else indexSql.push('CREATE INDEX '+(pg?'':'main.')+quote(name)+' ON '+(pg?qualified:quote(table))+keys);
+  }
   let sql='CREATE TABLE '+qualified+' ('+terms.join(', ')+')';
   if (mysql) {
     const options=definition.mysql!;
@@ -61,7 +82,7 @@ export function createStatement(engine:Engine,target:Target,definition:CreateDef
       collation.startsWith(charset+'_'));
     sql+=' ENGINE=InnoDB DEFAULT CHARSET='+charset+' COLLATE='+collation;
   }
-  return sql;
+  return {sql,indexSql};
 }
 
 export function createRequest(engine:Engine,input:CreateRequest,readOnly:boolean):CreateRequest {
@@ -69,11 +90,15 @@ export function createRequest(engine:Engine,input:CreateRequest,readOnly:boolean
   const {action,database,schema,table}=req;
   const keys=['action','database','table',...(Object.hasOwn(req,'schema')?['schema']:[])];
   requireValid(action==='source'||action==='probe'||action==='create');
-  shape(req,action==='source'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql']);
+  shape(req,action==='source'?keys:action==='probe'?[...keys,'definition']:[...keys,'definition','expected','sql','indexSql']);
   schemaRequest(engine,{database,schema,table,write:action!=='source'},readOnly);
   if (action!=='source') {
-    const sql=createStatement(engine,req,req.definition);
-    if (action==='create') requireValid(typeof req.expected==='string' && /^[a-f0-9]{64}$/.test(req.expected) && req.sql===sql);
+    const {sql,indexSql}=createStatements(engine,req,req.definition);
+    if (action==='create') {
+      array(req.indexSql,32);
+      requireValid(typeof req.expected==='string' && /^[a-f0-9]{64}$/.test(req.expected) && req.sql===sql &&
+        req.indexSql.length===indexSql.length && indexSql.every((s,i)=>req.indexSql[i]===s));
+    }
   }
   return req;
 }

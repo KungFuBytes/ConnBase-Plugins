@@ -2,7 +2,7 @@ import {isDeepStrictEqual} from 'node:util';
 import mysql,{type Connection,type ConnectionOptions,type ResultSetHeader,type RowDataPacket} from 'mysql2/promise';
 import {qualifyTable,quoteIdent} from '../../sdk/driver';
 import {schemaDigest} from '../schemaSession';
-import {createStatement,type CreateDefinition,type CreateRequest,type CreateResult} from '../schemaCreate';
+import {createStatements,type CreateDefinition,type CreateRequest,type CreateResult} from '../schemaCreate';
 
 const unavailable='无法核实 MySQL 对象、权限或完整建表定义。';
 const unknown='提交结果未知，请先核对目标表，勿重复创建。';
@@ -36,6 +36,18 @@ async function namespace(db:Connection,req:CreateRequest) {
   return info;
 }
 
+// Duplicate secondary keys can produce a warning after an implicit commit. A
+// prefix or expression needed to index these types cannot be reproduced either.
+function inlineKeys(req:CreateRequest,definition:CreateDefinition) {
+  const statements=createStatements('mysql',req,definition);
+  const {indexes,primaryKey,columns}=definition;
+  const keys=new Set([...primaryKey,...indexes.flatMap(i=>i.columns)]);
+  requireValid(statements.indexSql.length===0 &&
+    new Set(indexes.map(i=>JSON.stringify(i.columns))).size===indexes.length &&
+    !columns.some(c=>keys.has(c.name) && /^(?:text|blob|json)$/i.test(c.type)));
+  return statements;
+}
+
 async function missing(db:Connection,req:Exclude<CreateRequest,{action:'source'}>) {
   const ns=await namespace(db,req);
   const {database,table,definition}=req;
@@ -43,8 +55,8 @@ async function missing(db:Connection,req:Exclude<CreateRequest,{action:'source'}
     [database,table])).length);
   requireValid(!(await read(db,'SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS '+
     'WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? LIMIT 1',[database,table])).length);
-  const sql=createStatement('mysql',req,definition);
-  return {kind:'missing' as const,identity:schemaDigest('missing','mysql',ns,database,table,sql),sql};
+  const {sql,indexSql}=inlineKeys(req,definition);
+  return {kind:'missing' as const,identity:schemaDigest('missing','mysql',ns,database,table,sql,indexSql),sql,indexSql};
 }
 
 async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
@@ -72,26 +84,41 @@ async function inspect(db:Connection,req:CreateRequest,empty:boolean) {
       (c.CHARACTER_SET_NAME===null || (c.CHARACTER_SET_NAME===mysql.charset && c.COLLATION_NAME===mysql.collation)));
     return {name:String(c.COLUMN_NAME),type:String(c.COLUMN_TYPE),nullable:c.IS_NULLABLE==='YES'};
   });
-  const keys=await read(db,'SELECT INDEX_NAME,COLUMN_NAME,COLLATION,SUB_PART,INDEX_TYPE FROM information_schema.STATISTICS '+
-    'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY SEQ_IN_INDEX',args);
-  const primaryKey=keys.map(k=>{
-    requireValid(k.INDEX_NAME==='PRIMARY' && k.COLLATION==='A' && k.SUB_PART===null && k.INDEX_TYPE==='BTREE');
-    return String(k.COLUMN_NAME);
-  });
-  const definition:CreateDefinition={columns,primaryKey,mysql};
-  createStatement('mysql',req,definition);
+  const keys=await read(db,'SELECT INDEX_NAME,COLUMN_NAME,SEQ_IN_INDEX,NON_UNIQUE,COLLATION,SUB_PART,INDEX_TYPE,'+
+    'IS_VISIBLE,EXPRESSION,COMMENT,INDEX_COMMENT FROM information_schema.STATISTICS '+
+    'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX',args);
+  const groups=new Map<string,string[]>();
+  for (const k of keys) {
+    const name=k.INDEX_NAME;
+    const fields=groups.get(name)??[];
+    requireValid(typeof name==='string' && typeof k.COLUMN_NAME==='string' &&
+      String(k.SEQ_IN_INDEX)===String(fields.length+1) && String(k.NON_UNIQUE)===(name==='PRIMARY'?'0':'1') &&
+      k.COLLATION==='A' && k.SUB_PART===null && k.INDEX_TYPE==='BTREE' && k.IS_VISIBLE==='YES' &&
+      k.EXPRESSION===null && k.COMMENT==='' && k.INDEX_COMMENT==='');
+    fields.push(k.COLUMN_NAME);
+    groups.set(name,fields);
+  }
+  const primaryKey=groups.get('PRIMARY')??[];
+  groups.delete('PRIMARY');
+  const indexes=[...groups.keys()].sort().map(name=>({name,columns:groups.get(name)!}));
+  const definition:CreateDefinition={columns,primaryKey,indexes,mysql};
+  const statements=inlineKeys(req,definition);
   requireValid(!(await read(db,'SELECT 1 FROM information_schema.TRIGGERS '+
     'WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',args)).length);
   // Only accept DDL reproduced exactly from the proven metadata. Never execute SHOW CREATE text.
   const parts=columns.map(c=>q(c.name)+' '+c.type+(c.nullable?
     (/^(?:text|blob|json)$/i.test(c.type)?'':' DEFAULT NULL'):' NOT NULL'));
   if (primaryKey.length) parts.push('PRIMARY KEY ('+primaryKey.map(q).join(',')+')');
-  const expected='CREATE TABLE '+q(table)+' (\n  '+parts.join(',\n  ')+'\n) ENGINE=InnoDB DEFAULT CHARSET='+mysql.charset;
   const [ddl]=await db.query<RowDataPacket[]>('SHOW CREATE TABLE '+qualified);
   const actual=ddl[0]?.['Create Table'];
+  requireValid(typeof actual==='string');
+  // SHOW CREATE preserves the server's key order, independently of STATISTICS and the wire format.
+  const ordered=indexes.map(i=>'KEY '+q(i.name)+' ('+i.columns.map(q).join(',')+')');
+  ordered.sort((a,b)=>actual.indexOf(a)-actual.indexOf(b));
+  const expected='CREATE TABLE '+q(table)+' (\n  '+[...parts,...ordered].join(',\n  ')+'\n) ENGINE=InnoDB DEFAULT CHARSET='+mysql.charset;
   requireValid(actual===expected || actual===expected+' COLLATE='+mysql.collation);
   const identity=schemaDigest('mysql',info.server_id,database,table);
-  const revision=schemaDigest(identity,definition,actual);
+  const revision=schemaDigest(identity,definition,actual,statements);
   await db.rollback();
   return {identity,revision,definition};
 }
@@ -117,7 +144,7 @@ export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequ
     requireValid(!lost);
     signal.throwIfAborted();
     if (req.action==='probe') return proof;
-    requireValid(req.expected===proof.identity && req.sql===proof.sql);
+    requireValid(req.expected===proof.identity && req.sql===proof.sql && isDeepStrictEqual(req.indexSql,proof.indexSql));
     submitted=true;
     const [result]=await db.query<ResultSetHeader>({sql:proof.sql,timeout:30000});
     requireValid(!lost && result.warningStatus===0);
