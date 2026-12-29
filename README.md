@@ -69,7 +69,11 @@ SQLite 在执行前和分批返回行时响应取消，无法打断正在运行�
 
 创建请求的每个父表必须标明来源。新建父表传 `{kind:"created",table,identity,definition}`，取自本次创建回执，核实仍为空表。已明确选中的既有父表传 `{kind:"existing",table,identity,revision,definition}`。使用 `action:"reference"` 以只读操作核对目标父表和引用权限，返回 `kind:"reference"` 的身份、修订及定义快照，允许父表已有数据。创建子表前重新核实父表证据和完整键序。无 `kind` 的父表证明无效。禁止修改已有父表。数据传输单独审批。
 
-驱动核对父表及约束后再执行建表。SQLite 在文件副本中做完整性检查，PostgreSQL 在同一事务中对父表持有排他锁，MySQL 核对引用权限、外键重名和外键检查状态，隐式提交前后分别回读父表。多表循环、跨库和可延迟约束不支持此操作。
+驱动核对父表及约束后再执行建表。SQLite 在文件副本中做完整性检查，PostgreSQL 在同一事务中对父表持有排他锁，MySQL 核对引用权限、外键重名和外键检查状态，隐式提交前后分别回读父表。拒绝跨库和可延迟约束。
+
+成组创建互相引用的空表需要目标端另行提供 `sql.schema-cycle`。MySQL 2.1.22、PostgreSQL 2.0.20、SQLite 2.0.20 可写连接支持。在同一库和 Schema 内，一组 2 至 8 张表，连同组外父表最多 8 张。组内成员必须能沿外键互相到达。按审阅顺序提交完整定义、缺表证明与建表、索引、补加外键的 SQL。驱动独立生成并比对语句，拒绝拆组或替换。执行前再次核实组外父表。
+
+SQLite 在建表时声明全部外键。PostgreSQL、MySQL 先建完组内空表，再逐表补加组内跨表外键。MySQL 的 [DDL 会隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html)，且 [ALTER TABLE 可能释放锁](https://dev.mysql.com/doc/refman/8.4/en/lock-tables.html)。每次补加前重新锁表和核验，出错后保留分步状态，先回读现场再决定修复方式。禁止关闭外键检查、自动删除已建表或盲目重试。
 
 每列必填 `defaultValue`。没有默认值时传 `null`。数字、文本和布尔常量用 `{kind, value}` 表示，十进制值按字符串传递。只接受本引擎与列类型可完整复现的常量。带默认值的 SQL 只在预览中展示，避免将其写入审计日志。
 

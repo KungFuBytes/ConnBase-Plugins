@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ConnectionConfig } from '../../sdk/driver';
 import type { SqlSchemaSession } from '../../drivers/schemaSession';
 import type { CreateDefinition, CreateRequest, SqlSchemaCreate } from '../../drivers/schemaCreate';
+import type { CycleMember, SqlSchemaCycle } from '../../drivers/schemaCycle';
 import { SqliteAdapter } from './adapter';
 
 vi.mock('sql.js/dist/sql-wasm.wasm?url&inline', async () => {
@@ -56,6 +57,133 @@ async function fixture(filePath = ':memory:', readOnly = false) {
   }
   return { adapter, native, source, proof, reference, plan, session, create, createParent, close: () => adapter.disconnect() };
 }
+
+describe('SQLite cyclic table deployment', () => {
+  async function prepare(db:Awaited<ReturnType<typeof fixture>>, external=false) {
+    const members:CycleMember[]=[];
+    for(const [table,parent,column] of [['staff','teams','team_id'],['teams','staff','lead_id']]) {
+      const definition:CreateDefinition={
+        ...simple,
+        columns:[...simple.columns,{...simple.columns[0],name:column}],
+        indexes:[{name:'by_'+column,columns:[column],unique:false}],
+        foreignKeys:[{name:'fk_'+column,columns:[column],table:parent,references:['id'],onDelete:'SET NULL',onUpdate:'CASCADE'},
+          ...(external && table==='teams'?related.foreignKeys:[])],
+      };
+      const {expected,sql,indexSql}=await db.plan(table,definition);
+      members.push({table,definition,expected,sql,indexSql,alterSql:null});
+    }
+    return {database:'main',members};
+  }
+
+  it('creates all inline references on one private copy and retains both checks for later data', async()=>{
+    const db=await fixture();
+    try {
+      const run=db.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+      db.native().run("CREATE TABLE parent(id INTEGER PRIMARY KEY,label TEXT); INSERT INTO parent VALUES(7,'original')");
+      const plan=await prepare(db,true),parent=await db.reference('parent');
+      const original=db.native(), staged=vi.spyOn(original,'export');
+      expect(await run({action:'probe',...plan},signal)).toEqual({kind:'ready'});
+      await expect(run({action:'create',...plan,parents:[{...parent,revision:'a'.repeat(64)}]},signal)).rejects.toThrow();
+      expect(staged).not.toHaveBeenCalled();
+      const result=await run({action:'create',...plan,parents:[parent]},signal);
+      expect(staged).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({kind:'created',tables:plan.members.map(({table,definition})=>({
+        table,identity:expect.stringMatching(/^[a-f0-9]{64}$/),definition,rows:0,
+      }))});
+      expect(await db.reference('parent')).toEqual(parent);
+      expect(db.native().exec('SELECT * FROM parent')[0].values).toEqual([[7,'original']]);
+      expect(()=>db.native().run('INSERT INTO staff(id,team_id) VALUES(2,7)')).toThrow(/FOREIGN KEY/);
+      expect(()=>db.native().run('INSERT INTO teams(id,lead_id) VALUES(7,2)')).toThrow(/FOREIGN KEY/);
+      db.native().run('INSERT INTO teams(id) VALUES(7); INSERT INTO staff(id,team_id) VALUES(2,7); UPDATE teams SET lead_id=2');
+      expect(db.native().exec('PRAGMA foreign_key_check')).toEqual([]);
+    } finally {await db.close();}
+  });
+
+  it('rejects an occupied or externally referenced last member before staging any table',async()=>{
+    for(const ddl of ['CREATE TABLE teams(id INTEGER PRIMARY KEY)',
+      'CREATE TABLE elsewhere (id INTEGER REFERENCES TeAmS(id))','CREATE INDEX by_lead_id ON parent(id)']) {
+      const db=await fixture();
+      try {
+        db.native().run('CREATE TABLE parent(id INTEGER PRIMARY KEY)');
+        const run=db.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+        const plan=await prepare(db);
+        db.native().run(ddl);
+        const staged=vi.spyOn(db.native(),'export');
+        await expect(run({action:'probe',...plan},signal)).rejects.toThrow();
+        await expect(run({action:'create',...plan,parents:[]},signal)).rejects.toThrow();
+        expect(staged).not.toHaveBeenCalled();
+        expect(db.native().exec("SELECT 1 FROM main.sqlite_schema WHERE name='staff'")).toEqual([]);
+      } finally {await db.close();}
+    }
+  });
+
+  it('requires every namespace proof and verifies foreign keys before touching the live database',async()=>{
+    const db=await fixture();
+    try {
+      const run=db.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+      const plan=await prepare(db),stale=structuredClone(plan);
+      stale.members[1].expected='e'.repeat(64);
+      const staged=vi.spyOn(db.native(),'export');
+      await expect(run({action:'probe',...stale},signal)).rejects.toThrow();
+      await expect(run({action:'create',...stale,parents:[]},signal)).rejects.toThrow();
+      db.native().run('PRAGMA foreign_keys=OFF');
+      await expect(run({action:'create',...plan,parents:[]},signal)).rejects.toThrow(/外键检查/);
+      expect(staged).not.toHaveBeenCalled();
+      expect(db.native().exec('PRAGMA foreign_keys')[0].values).toEqual([[0]]);
+    } finally {await db.close();}
+  });
+
+  it('discards both tables on a late index failure, a bad readback or a cancellation before publication',async()=>{
+    const dir=await mkdtemp(join(tmpdir(),'connbase-sqlite-cycle-')),file=join(dir,'cycle.sqlite');
+    const db=await fixture(file);
+    try {
+      const run=db.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+      const plan=await prepare(db);
+      const original=db.native(),bytes=await readFile(file);
+      const proto=Object.getPrototypeOf(original) as import('sql.js').Database,prepareSql=proto.prepare;
+      for(const failure of ['index','readback','cancel']) {
+        const controller=new AbortController();
+        let created=false;
+        const inject=vi.spyOn(proto,'prepare').mockImplementation(function(this:typeof original,sql,params) {
+          if(this!==original && sql===plan.members[1].indexSql[0]) {
+            created=this.exec("SELECT count(*) FROM main.sqlite_schema WHERE name IN ('staff','teams')")[0].values[0][0]===2;
+            if(failure==='index')throw Error('index');
+            if(failure==='cancel')controller.abort();
+            else return prepareSql.call(this,'CREATE INDEX main.by_lead_id ON teams(label)');
+          }
+          return prepareSql.call(this,sql,params);
+        });
+        try {
+          expect(await run({action:'create',...plan,parents:[]},controller.signal)).toEqual({
+            kind:'partial',statuses:['rolled-back',failure==='index'?'failed':'rolled-back'],
+          });
+        }
+        finally {inject.mockRestore();}
+        expect(created).toBe(true);
+        expect(db.native()).toBe(original);
+        expect(await readFile(file)).toEqual(bytes);
+      }
+      expect((await run({action:'create',...plan,parents:[]},signal)).kind).toBe('created');
+      const fresh=await fixture(file,true);
+      try {
+        expect(fresh.adapter.capabilities['sql.schema-cycle']).toBeUndefined();
+        for (const {table,definition} of plan.members) expect(await fresh.source(table)).toMatchObject({definition});
+      } finally {await fresh.close();}
+    } finally {await db.close();await unlink(file);await rmdir(dir);}
+  });
+
+  it('never claims rollback when a save may have published the new schema',async()=>{
+    const db=await fixture();
+    try {
+      const run=db.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+      const plan=await prepare(db);
+      const fail=vi.spyOn(db.adapter as unknown as {saveToDisk:()=>void},'saveToDisk')
+        .mockImplementationOnce(()=>{throw Error('save interrupted');});
+      try {await expect(run({action:'create',...plan,parents:[]},signal)).rejects.toThrow(/save interrupted/);}
+      finally {fail.mockRestore();}
+    } finally {await db.close();}
+  });
+});
 
 describe('SQLite missing table deployment', () => {
   it('references an existing parent with data, preserving rows and accepting two empty children', async () => {

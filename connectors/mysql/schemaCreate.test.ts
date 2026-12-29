@@ -3,6 +3,7 @@ import {afterEach,expect,it,vi} from 'vitest';
 import type {ConnectionConfig} from '../../sdk/driver';
 import {MysqlAdapter} from '../../drivers/mysql/adapter';
 import type {CreateDefinition,SqlSchemaCreate} from '../../drivers/schemaCreate';
+import type {SqlSchemaCycle} from '../../drivers/schemaCycle';
 
 const native=createRequire(new URL('../../drivers/mysql/adapter.ts', import.meta.url))('mysql2/promise');
 const table={database:'shop',table:'items'};
@@ -79,9 +80,145 @@ function fixture(readOnly=false){
   const connection={on:vi.fn(),execute:run,query:run,rollback:vi.fn(),destroy:vi.fn()};
   vi.spyOn(native,'createConnection').mockResolvedValue(connection);
   const call=adapter.capabilities['sql.schema-create'] as SqlSchemaCreate;
-  return {options,catalog,parent,call,run,writes:()=>run.mock.calls.filter(([input])=>(typeof input==='string'?input:input.sql).startsWith('CREATE TABLE'))};
+  return {adapter,options,catalog,parent,call,run,writes:()=>run.mock.calls.filter(([input])=>(typeof input==='string'?input:input.sql).startsWith('CREATE TABLE'))};
 }
 afterEach(()=>vi.restoreAllMocks());
+
+async function cycleFixture() {
+  const f=fixture();
+  const names=['items','parents'];
+  const catalog=[f.catalog,f.parent];
+  const state={omit:'',disabled:false,locks:0,created:0,alters:0,stopOn:'',orphan:false,rows:false,
+    generation:[0,0],onLock:()=>{},onAlter:()=>{}};
+  const original=f.run.getMockImplementation()!;
+  f.run.mockImplementation(async(input,args=[])=>{
+    const sql=typeof input==='string'?input:input.sql;
+    if(sql.includes('SCHEMA_PRIVILEGES')) return [[...['CREATE','ALTER','TRIGGER','LOCK TABLES','SELECT','PROCESS',
+      'REFERENCES','INSERT'].filter(p=>p!==state.omit).map(privilege=>({privilege}))]];
+    if(sql.includes('INNODB_FOREIGN'))return [state.orphan?[{}]:[]];
+    if(sql.includes('INNODB_TABLES')) {
+      if(state.disabled)throw Error('private-account');
+      const index=names.findIndex(t=>'shop/'+t===args[0]);
+      const id=state.generation[index];
+      return [id?[{NAME:args[0],generation:String(id)}]:[]];
+    }
+    if(sql.startsWith('LOCK TABLES')) {
+      if(state.created!==2 || !names.every(name=>sql.includes('`shop`.`'+name+'` WRITE')))throw Error();
+      state.locks++;
+      state.onLock();
+      return [[]];
+    }
+    if(sql==='UNLOCK TABLES'||sql==='COMMIT')return [[]];
+    if(sql.startsWith('CREATE TABLE')) {
+      const n=state.created++;
+      state.generation[n]=10+n;
+      if(state.stopOn==='create-'+n)throw Error('private-account');
+    }
+    if(sql.startsWith('SELECT 1 FROM `shop`.') && state.locks && state.rows)return [[{'1':1}]];
+    if(sql.startsWith('ALTER TABLE')) {
+      const n=state.alters++,t=names[n],other=names[1-n];
+      if(!state.locks || !sql.startsWith('ALTER TABLE `shop`.`'+t+'` ADD CONSTRAINT `fk_'+t+'`'))throw Error();
+      if(state.stopOn==='alter-'+n)throw Error('private-account');
+      state.generation[n]+=10;
+      catalog[n].foreign=[{CONSTRAINT_SCHEMA:'shop',TABLE_SCHEMA:'shop',TABLE_NAME:t,UNIQUE_CONSTRAINT_SCHEMA:'shop',
+        REFERENCED_TABLE_SCHEMA:'shop',ENFORCED:'YES',MATCH_OPTION:'NONE',ORDINAL_POSITION:1,POSITION_IN_UNIQUE_CONSTRAINT:1,
+        CONSTRAINT_NAME:'fk_'+t,REFERENCED_TABLE_NAME:other,PARENT_NAME:other,UNIQUE_CONSTRAINT_NAME:'PRIMARY',
+        DELETE_RULE:'NO ACTION',UPDATE_RULE:'NO ACTION',COLUMN_NAME:'catalog',REFERENCED_COLUMN_NAME:'id'}];
+      catalog[n].ddl=catalog[n].ddl.replace('\n) ENGINE=',',\n  CONSTRAINT `fk_'+t+
+        '` FOREIGN KEY (`catalog`) REFERENCES `'+other+'` (`id`)\n) ENGINE=');
+      state.onAlter();
+      return [{warningStatus:0}];
+    }
+    return original(input,args);
+  });
+  const cycle=f.adapter.capabilities['sql.schema-cycle'] as SqlSchemaCycle;
+  const members=await Promise.all(names.map(async(t,i)=>{
+    const other=names[1-i];
+    const base={...indexed,indexes:indexed.indexes.map(k=>({...k,unique:i===1 && k.name==='Z_slot'}))};
+    const definition:CreateDefinition={...base,foreignKeys:[{name:'fk_'+t,columns:['catalog'],table:other,
+      references:['id'],onDelete:'NO ACTION',onUpdate:'NO ACTION'}]};
+    const empty=await f.call({...probe,table:t,definition:base},signal);
+    const final=await f.call({...probe,table:t,definition},signal);
+    if (empty.kind!=='missing'||final.kind!=='missing') throw Error();
+    return {table:t,definition,expected:final.identity,sql:empty.sql,indexSql:[],alterSql:'ALTER TABLE `shop`.`'+t+
+      '` ADD CONSTRAINT `fk_'+t+'` FOREIGN KEY (`catalog`) REFERENCES `shop`.`'+other+
+      '` (`id`) ON DELETE NO ACTION ON UPDATE NO ACTION'};
+  }));
+  const review={action:'probe' as const,database:'shop',members};
+  const create={...review,action:'create' as const,parents:[]};
+  return {f,cycle,state,review,create};
+}
+
+it('only advertises cycle creation on writable MySQL and rechecks privileges, names and DDL before writes',async()=>{
+  expect(fixture(true).adapter.capabilities['sql.schema-cycle']).toBeUndefined();
+  const {f,cycle,state,review,create}=await cycleFixture();
+  expect(await cycle(review,signal)).toEqual({kind:'ready'});
+  for(const omit of ['ALTER','LOCK TABLES','INSERT','CREATE','REFERENCES','PROCESS']) {
+    state.omit=omit;
+    await expect(cycle(review,signal)).rejects.toThrow();
+  }
+  state.omit='';
+  state.disabled=true;
+  await expect(cycle(review,signal)).rejects.toThrow(/^无法核实/);
+  state.disabled=false;
+  state.orphan=true;
+  await expect(cycle(review,signal)).rejects.toThrow();
+  state.orphan=false;
+  f.options.occupied=true;
+  await expect(cycle(review,signal)).rejects.toThrow();
+  f.options.occupied=false;
+  f.options.foreignChecks=0;
+  await expect(cycle(review,signal)).rejects.toThrow();
+  f.options.foreignChecks=1;
+  const changed=structuredClone(create);
+  changed.members[1].alterSql+='; DROP TABLE x';
+  await expect(cycle(changed,signal)).rejects.toThrow();
+  const stale=structuredClone(create);
+  stale.members[1].expected='c'.repeat(64);
+  expect(await cycle(stale,signal)).toEqual({kind:'partial',statuses:['failed','not-run','not-run','not-run']});
+  expect(state.created+state.alters).toBe(0);
+});
+
+it('checks all tables while locked and accepts the new InnoDB generation only for the altered member',async()=>{
+  const {cycle,state,create}=await cycleFixture();
+  expect(await cycle(create,signal)).toMatchObject({kind:'created',tables:create.members.map(m=>({
+    table:m.table,definition:m.definition,rows:0,identity:expect.stringMatching(/^[a-f0-9]{64}$/),
+  }))});
+  expect(state.generation).toEqual([20,21]);
+  expect(state.locks).toBe(2);
+});
+
+it('reacquires and checks locks after each implicit ALTER commit before touching the next table',async()=>{
+  const {cycle,state,create}=await cycleFixture();
+  state.onLock=()=>{if(state.locks===2)state.generation[1]++;};
+  expect(await cycle(create,signal)).toEqual({kind:'partial',statuses:['applied','applied','applied','failed']});
+  expect(state.alters).toBe(1);
+});
+
+it.each(['row','same-named table'])('stops before ALTER if a %s appeared before obtaining the write locks',async why=>{
+  const {cycle,state,create}=await cycleFixture();
+  state.onLock=()=>{if(why==='row')state.rows=true;else state.generation[1]++;};
+  expect(await cycle(create,signal)).toEqual({kind:'partial',statuses:['applied','applied','failed','not-run']});
+  expect(state.alters).toBe(0);
+});
+
+it('stops when another table generation changes during ALTER',async()=>{
+  const {cycle,state,create}=await cycleFixture();
+  state.onAlter=()=>state.generation[1]++;
+  expect(await cycle(create,signal)).toEqual({kind:'partial',statuses:['applied','applied','unknown','not-run']});
+  expect(state.alters).toBe(1);
+});
+
+it.each(['create-1','alter-1','cancel'])('reports the committed prefix and never drops tables on %s',async when=>{
+  const {cycle,state,create,f}=await cycleFixture();
+  const stop=new AbortController();
+  if(when==='cancel')state.onAlter=()=>stop.abort();
+  else state.stopOn=when;
+  const statuses=when==='cancel'?['applied','applied','unknown','not-run']:
+    when==='create-1'?['applied','unknown','not-run','not-run']:['applied','applied','applied','unknown'];
+  expect(await cycle(create,stop.signal)).toEqual({kind:'partial',statuses});
+  expect(f.run.mock.calls.map(([sql])=>typeof sql==='string'?sql:sql.sql).join('\n')).not.toMatch(/DROP TABLE|SET .*foreign_key_checks/i);
+});
 
 const child:CreateDefinition={...indexed,foreignKeys:[
   {name:'Z_pair',columns:['slot','id'],table:'parents',references:['slot','id'],onDelete:'NO ACTION',onUpdate:'RESTRICT'},

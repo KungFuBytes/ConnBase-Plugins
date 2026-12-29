@@ -46,6 +46,8 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     assert.equal(typeof db.capabilities?.['sql.verified-replace'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-batch'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-batch'] === 'function', canMerge);
+    assert.equal(runtime.profile.capabilities.includes('sql.schema-cycle'),canMerge);
+    assert.equal(typeof db.capabilities?.['sql.schema-cycle']==='function',canMerge);
     if (canMerge) {
       const read = mod.exports.createAdapter({
         type: entry.name, readOnly: true, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
@@ -53,6 +55,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       assert.equal(read.capabilities['sql.verified-merge'], undefined);
       assert.equal(read.capabilities['sql.verified-replace'], undefined);
       assert.equal(read.capabilities['sql.verified-batch'], undefined);
+      assert.equal(read.capabilities['sql.schema-cycle'], undefined);
       assert.equal(typeof read.capabilities['sql.schema-session'], 'function');
       assert.equal(typeof read.capabilities['sql.schema-create'], 'function');
       assert.equal(typeof read.capabilities['sql.catalog-search'], 'function');

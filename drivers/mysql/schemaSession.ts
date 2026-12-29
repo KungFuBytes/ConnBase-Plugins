@@ -1,4 +1,5 @@
 import mysql, { type Connection, type ConnectionOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
+import {innodbName} from './innodbName';
 import { qualifyTable, type TableStructure } from '../../sdk/driver';
 import {
   schemaDigest, schemaName, schemaType, withSchemaWork,
@@ -105,14 +106,14 @@ async function inspect(db: Connection, req: SchemaRequest, replacing = false): P
 const blocked = '无法核对 InnoDB 表身份、隔离级别或跨库外键，请检查 PROCESS 权限及目标表是否分区。';
 async function generation(db: Connection, req: SqlAppendRequest): Promise<string> {
   const { database, table } = req;
-  const name = database + '/' + table;
+  const name = innodbName(database,table);
   const [ids] = await db.execute<RowDataPacket[]>(
     'SELECT NAME, CAST(TABLE_ID AS CHAR) AS generation, DATABASE() AS db_name, ' +
     '@@SESSION.transaction_isolation AS isolation_level, @@SESSION.foreign_key_checks AS foreign_checks, ' +
     '@@SESSION.unique_checks AS unique_checks FROM information_schema.INNODB_TABLES WHERE NAME=?', [name])
     .catch(() => { throw Error(blocked); });
   const id = ids[0];
-  // Partition entries and escaped InnoDB dictionary names do not prove an exact match.
+  // Reject partitions and any dictionary name that does not match exactly.
   if (ids.length !== 1 || id.NAME !== name || !/^[1-9]\d*$/.test(id.generation) ||
       id.db_name !== database || id.isolation_level !== 'REPEATABLE-READ' ||
       String(id.foreign_checks) !== '1' || String(id.unique_checks) !== '1') throw Error(blocked);
@@ -127,7 +128,7 @@ export async function mysqlBatchIdentity(db: Connection, req: SqlAppendRequest):
 
 export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
   const { database, table } = req;
-  const name = database + '/' + table;
+  const name = innodbName(database,table);
   const id=await generation(db,req);
   const [links] = await db.execute<RowDataPacket[]>(
     'SELECT 1 FROM information_schema.INNODB_FOREIGN WHERE FOR_NAME=? OR REF_NAME=? ' +

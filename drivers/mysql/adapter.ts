@@ -34,7 +34,8 @@ import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifie
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { mysqlBatchIdentity, mysqlReplacementIdentity, mysqlSchemaSession } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
-import { mysqlSchemaCreate } from './schemaCreate';
+import { cycleRequest, type SqlSchemaCycle } from '../schemaCycle';
+import { mysqlSchemaCreate, mysqlSchemaCycle } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
 import { mysqlCatalog } from './catalog';
 import net from 'node:net';
@@ -81,6 +82,7 @@ export class MysqlAdapter implements SqlAdapter {
         'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows,
+        'sql.schema-cycle': this.schemaCycle,
         'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
@@ -360,6 +362,16 @@ export class MysqlAdapter implements SqlAdapter {
     return withCancellation(this.running,parent,signal=>mysqlSchemaCreate(options,req,signal));
   };
 
+  private schemaCycle: SqlSchemaCycle = async (input,parent) => {
+    const req=cycleRequest('mysql',input,this.readOnly);
+    this.ensurePool();
+    const options=this.controlOptions;
+    if(this.config.type!=='mysql' || !options || (options.database && options.database!==req.database)) {
+      throw Error('当前连接不支持该数据库的循环外键部署。');
+    }
+    return withCancellation(this.running,parent,signal=>mysqlSchemaCycle(options,req,signal));
+  };
+
   private schemaSession: SqlSchemaSession = async (input, work, parent) => {
     const req = schemaRequest('mysql', input, this.readOnly);
     this.ensurePool();
@@ -408,7 +420,7 @@ export class MysqlAdapter implements SqlAdapter {
     }
     const updating = 'mode' in req && (req.mode==='update' || req.mode==='upsert');
     await this.verifyNoTriggers(db, req, kind==='replace' || (kind==='batch' && updating));
-    if (kind==='merge' || kind==='batch') await this.verifyMergeTarget(db, req);
+    if (kind==='merge' || kind==='batch') await this.verifyMergeTarget(db, req, updating);
     const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
     const primary = indexes.filter(r => r.Key_name === 'PRIMARY');
     if (kind !== 'append' && primary.some(r => !r.Column_name || r.Sub_part != null)) throw Error('不支持前缀或表达式主键。');
@@ -526,13 +538,13 @@ export class MysqlAdapter implements SqlAdapter {
     return rights.length===1 && String(rights[0].partial)==='0' && (!checkChildren || String(rights[0].global_select)==='1');
   }
 
-  private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {
+  private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest, updating:boolean) {
     const [effects] = await db.execute<RowDataPacket[]>(
       "SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? " +
       "AND (GENERATION_EXPRESSION<>'' OR LOWER(EXTRA) LIKE '%on update%') " +
-      "UNION ALL SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS " +
-      "WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? AND UPDATE_RULE IN ('CASCADE','SET NULL','SET DEFAULT') LIMIT 1",
-      [req.database, req.table, req.database, req.table]);
+      (updating ? "UNION ALL SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS " +
+        "WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=? AND UPDATE_RULE IN ('CASCADE','SET NULL','SET DEFAULT') " : '') +
+      "LIMIT 1",updating?[req.database, req.table, req.database, req.table]:[req.database, req.table]);
     if (effects.length) throw Error('目标表存在自动更新、生成列或级联更新，无法独立合并。');
   }
 

@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PostgresAdapter } from '../../drivers/postgresql/adapter';
 import type { CreateDefinition, CreateRequest, SqlSchemaCreate } from '../../drivers/schemaCreate';
+import { cycleStatements, type CycleMember, type SqlSchemaCycle } from '../../drivers/schemaCycle';
 import type { SqlSchemaSession } from '../../drivers/schemaSession';
 import type { ConnectionConfig } from '../../sdk/driver';
 
@@ -41,6 +42,8 @@ function fixture(readOnly = false) {
   const db = new PostgresAdapter({ type: 'postgresql', database: scope.database, readOnly } as ConnectionConfig, '127.0.0.1', 0);
   const controller = new AbortController();
   const state = { occupied: false, namespace: 20, noKey: false, special: false, extraIndex: false,
+    cyclic:new Map<string,CreateDefinition['foreignKeys']>(), alterTrigger:false, failAlter:'', driftAfterAlter:false,
+    failRollback:false,
     columns: definition.columns, defaults: new Map<string,string>(),
     foreignKeys: [] as CreateDefinition['foreignKeys'], canReference: true, invalidForeign: false,
     specialParentKey: false, missingParts: false,
@@ -59,10 +62,11 @@ function fixture(readOnly = false) {
     if (text.startsWith('LOCK TABLE ONLY')) table = text.split('"')[3];
     const parent = table !== scope.table;
     const oid = table === 'catalog' ? state.parentOid : table === 'inventory' ? 32 : 30;
-    const foreign = parent ? [] : state.foreignKeys;
+    const foreign = state.cyclic.get(table) ?? (parent ? [] : state.foreignKeys);
     if (text.includes('FROM pg_catalog.pg_database d')) {
-      const [, , , names, createsIndexes] = args[1] as [string, string, string, string[], boolean];
+      const [, , , names, createsIndexes, , alters] = args[1] as [string, string, string, string[], boolean,boolean,boolean];
       if (state.indexTrigger && createsIndexes && text.includes("'CREATE INDEX'=ANY(evttags)")) return { rows: [] };
+      if (state.alterTrigger && alters && text.includes("'ALTER TABLE'=ANY(evttags)")) return {rows:[]};
       const relations = state.occupied ? names.length : names.includes(state.taken) ? 1 : 0;
       return { rows: [{ dbid: 2, namespace: state.namespace, started: '123.45', port: 5432,
         occupied: state.occupied, relations }] };
@@ -72,6 +76,11 @@ function fixture(readOnly = false) {
       if (state.changeAfterCreate) state.namespace++;
       state.occupied = true;
       return { command: 'CREATE' };
+    }
+    if (text.startsWith('ALTER TABLE')) {
+      if (text.split('"')[3]===state.failAlter) throw Error('private SQL and role');
+      if (state.driftAfterAlter) state.parentVersion++;
+      return {command:'ALTER'};
     }
     if (text.startsWith('CREATE INDEX') || text.startsWith('CREATE UNIQUE INDEX')) {
       const index = text === uniqueSql ? uniqueDefinition.indexes[0] : indexed.indexes[indexSql.indexOf(text)];
@@ -97,7 +106,7 @@ function fixture(readOnly = false) {
       attnotnull: !c.nullable, comment: null, attoptions: parent ? ['pg_attver=' + state.parentVersion] : null,
     })) };
     if (text.includes('FROM pg_index i JOIN')) return { rows: [
-      ...state.ordinary.map(({name, columns, unique}) => ({
+      ...(state.cyclic.size && parent ? [] : state.ordinary).map(({name, columns, unique}) => ({
         relname: name, indisprimary: false, indisunique: unique || state.unique,
         names: state.reverseColumns ? [...columns].reverse() : columns,
         plain: !unique && !state.unique, comment: state.notedIndex ? 'metadata' : null,
@@ -120,6 +129,7 @@ function fixture(readOnly = false) {
     }
     if (text.startsWith('SELECT 1 FROM ONLY ')) return { rows: (parent ? state.populatedParent : state.nonempty) ? [{ count: 1 }] : [] };
     if (text === 'COMMIT' && state.failCommit) throw Error('private connection details');
+    if (text === 'ROLLBACK' && state.failRollback) throw Error('no rollback response');
     return { rows: [], command: text.split(' ')[0] };
   });
   const run = db.capabilities['sql.schema-create'] as SqlSchemaCreate;
@@ -140,6 +150,97 @@ function fixture(readOnly = false) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+describe('PostgreSQL cyclic table deployment',()=>{
+  async function prepare(f:ReturnType<typeof fixture>,external=false) {
+    const members:CycleMember[]=[];
+    const {database,schema}=scope;
+    const group=new Set(['items','catalog']);
+    for (const table of group) {
+      const foreignKeys:CreateDefinition['foreignKeys']=table==='items' ? child.foreignKeys :
+        [{...child.foreignKeys[0],name:'FK_items',table:'items'}];
+      if (external && table==='catalog') foreignKeys.push({...child.foreignKeys[0],name:'FK_vendor',table:'inventory'});
+      const def={...(table==='items'?indexed:definition),foreignKeys};
+      const target={database,schema,table};
+      const proof=await f.run({...target,action:'probe',definition:def},f.signal);
+      if(proof.kind!=='missing')throw Error('Missing proof');
+      f.state.cyclic.set(table,foreignKeys);
+      members.push({table,definition:def,expected:proof.identity,...cycleStatements('postgresql',target,def,group)});
+    }
+    f.seen.length=0;
+    return {run:f.db.capabilities['sql.schema-cycle'] as SqlSchemaCycle,plan:{database,schema,members}};
+  }
+
+  it('creates indexes before adding the cross-table constraints and verifies both tables in one transaction',async()=>{
+    const f=fixture(),{run,plan}=await prepare(f,true);
+    const parent=await f.reference('inventory');
+    expect(await run({action:'probe',...plan},f.signal)).toEqual({kind:'ready'});
+    expect(f.seen.some(q=>/^(CREATE|ALTER)/.test(q))).toBe(false);
+    f.seen.length=0;
+    const result=await run({action:'create',...plan,parents:[parent]},f.signal);
+    expect(result).toEqual({kind:'created',tables:plan.members.map(({table,definition})=>({
+      table,identity:expect.stringMatching(/^[0-9a-f]{64}$/),definition,rows:0,
+    }))});
+    const [items,catalog]=plan.members;
+    expect(f.seen.filter(q=>/^(BEGIN|CREATE|ALTER|COMMIT|ROLLBACK)/.test(q))).toEqual([
+      'BEGIN',items.sql,...indexSql,catalog.sql,items.alterSql,catalog.alterSql,'COMMIT',
+    ]);
+    expect(f.seen.filter(q=>q==='LOCK TABLE ONLY "audit"."inventory" IN ACCESS EXCLUSIVE MODE')).toHaveLength(2);
+    expect(f.seen.filter(q=>q.startsWith('SELECT 1 FROM ONLY'))).toEqual([
+      'SELECT 1 FROM ONLY "audit"."items" LIMIT 1','SELECT 1 FROM ONLY "audit"."catalog" LIMIT 1',
+    ]);
+  });
+
+  it('only exposes the group writer on writable native PostgreSQL sessions',()=>{
+    for (const config of [{type:'kingbase'},{type:'opengauss'},{type:'postgresql',readOnly:true}]) {
+      const db=new PostgresAdapter(config as ConnectionConfig,'127.0.0.1',0);
+      expect(db.capabilities['sql.schema-cycle']).toBeUndefined();
+    }
+  });
+
+  it('blocks ALTER triggers or an occupied final name before the first DDL',async()=>{
+    const f=fixture(),{run,plan}=await prepare(f);
+    for (const trigger of [true,false]) {
+      f.state.alterTrigger=trigger;
+      f.state.taken=trigger?'':'catalog';
+      await expect(run({action:'probe',...plan},f.signal)).rejects.toThrow();
+      await expect(run({action:'create',...plan,parents:[]},f.signal)).rejects.toThrow();
+    }
+    expect(f.seen.some(q=>/^(CREATE|ALTER)/.test(q))).toBe(false);
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+
+  it.each(['alter','parent','foreign','rows','commit','rollback'])('checks receipts on late %s failure',async failure=>{
+    const f=fixture(),{run,plan}=await prepare(f,true);
+    const parent=await f.reference('inventory');
+    f.state.failAlter=failure==='alter'||failure==='rollback'?'catalog':'';
+    f.state.failRollback=failure==='rollback';
+    f.state.driftAfterAlter=failure==='parent';
+    f.state.invalidForeign=failure==='foreign';
+    f.state.populatedParent=failure==='rows';
+    f.state.failCommit=failure==='commit';
+    const result=run({action:'create',...plan,parents:[parent]},f.signal);
+    if (failure==='commit'||failure==='rollback') {
+      await expect(result).rejects.toThrow(failure==='commit'?/提交结果未知/:/PostgreSQL/);
+    } else {
+      expect(await result).toEqual({kind:'partial',statuses:[
+        'rolled-back','rolled-back','rolled-back',failure==='alter'?'failed':'rolled-back',
+      ]});
+    }
+    expect(f.seen.filter(q=>q.startsWith('ALTER TABLE'))).toHaveLength(2);
+    expect(f.seen.at(-1)).toBe(failure==='commit'?'COMMIT':'ROLLBACK');
+  });
+
+  it('counts each table with its indexes as a single step and leaves subsequent statements unattempted',async()=>{
+    const f=fixture(),{run,plan}=await prepare(f);
+    f.state.indexError='by_amount';
+    expect(await run({action:'create',...plan,parents:[]},f.signal)).toEqual({
+      kind:'partial',statuses:['failed','not-run','not-run','not-run'],
+    });
+    expect(f.seen.some(text=>text===plan.members[1].sql || text.startsWith('ALTER TABLE'))).toBe(false);
+    expect(f.seen.at(-1)).toBe('ROLLBACK');
+  });
+});
 
 describe('PostgreSQL missing-table creation', () => {
   it('inspects an existing parent read-only and requires REFERENCES independently of source inspection', async () => {

@@ -1,8 +1,10 @@
 import {isDeepStrictEqual} from 'node:util';
+import {innodbName} from './innodbName';
 import mysql,{type Connection,type ConnectionOptions,type ResultSetHeader,type RowDataPacket} from 'mysql2/promise';
 import {qualifyTable,quoteIdent} from '../../sdk/driver';
 import {schemaDigest} from '../schemaSession';
-import {createStatements,type CreateDefault,type CreateDefinition,type CreateForeignKey,type CreateRequest,type CreateResult} from '../schemaCreate';
+import {createStatements,type CreateDefault,type CreateDefinition,type CreateForeignKey,type CreateParent,type CreateRequest,type CreateResult} from '../schemaCreate';
+import type {CycleMember,CycleRequest,CycleResult} from '../schemaCycle';
 
 const unavailable='无法核实 MySQL 对象、权限或完整建表定义。';
 const unknown='提交结果未知，请先核对目标表，勿重复创建。';
@@ -11,7 +13,7 @@ const read=async(db:Connection,sql:string,args:string[]) =>
   (await db.execute<RowDataPacket[]>({sql,timeout:15000},args))[0];
 
 // An empty catalog is only evidence of absence if the account sees the entire database.
-async function namespace(db:Connection,req:CreateRequest) {
+async function namespace(db:Connection,req:CreateRequest,cycle=false) {
   const {database,table}=req;
   const scope=await read(db,'SELECT @@server_uuid AS server_id,SCHEMA_NAME AS db_name,@@lower_case_table_names AS fold,'+
     '@@GLOBAL.partial_revokes AS partial,@@SESSION.sql_generate_invisible_primary_key AS automatic_pk,'+
@@ -47,6 +49,7 @@ async function namespace(db:Connection,req:CreateRequest) {
     [database]);
   const required=['SELECT','TRIGGER'];
   if(writing) required.push('CREATE');
+  if(cycle) required.push('ALTER','INSERT','LOCK TABLES','PROCESS');
   if(req.action==='reference'||(writing && req.definition.foreignKeys.length)) required.push('REFERENCES');
   requireValid(required.every(p=>rights.some(r=>r.privilege===p)));
   return info;
@@ -70,8 +73,8 @@ function inlineKeys(req:CreateRequest,definition:CreateDefinition) {
   return statements;
 }
 
-async function missing(db:Connection,req:Extract<CreateRequest,{action:'probe'|'create'}>) {
-  const ns=await namespace(db,req);
+async function missing(db:Connection,req:Extract<CreateRequest,{action:'probe'|'create'}>,cycle=false) {
+  const ns=await namespace(db,req,cycle);
   const {database,table,definition}=req;
   requireValid(!(await read(db,'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
     [database,table])).length);
@@ -231,7 +234,7 @@ async function inspectLocked(db:Connection,req:CreateRequest,empty:boolean) {
   return {identity,revision,definition};
 }
 
-async function verifyParents(db:Connection,req:Extract<CreateRequest,{action:'create'}>) {
+async function verifyParents(db:Connection,req:{database:string;parents:CreateParent[]}) {
   for(const parent of req.parents) {
     // Only a separately reviewed, revision-bound parent may already have rows.
     requireValid(parent.kind==='created'||parent.kind==='existing');
@@ -291,6 +294,126 @@ export async function mysqlSchemaCreate(options:ConnectionOptions,req:CreateRequ
     throw Error(unavailable);
   } finally {
     signal.removeEventListener('abort',cancel);
+    db.destroy();
+  }
+}
+
+async function generation(db:Connection,database:string,table:string,absent=false) {
+  const name=innodbName(database,table);
+  const ids=await read(db,'SELECT NAME,CAST(TABLE_ID AS CHAR) AS generation FROM information_schema.INNODB_TABLES '+
+    'WHERE NAME=?',[name]);
+  if(absent) {
+    requireValid(!ids.length && !(await read(db,'SELECT 1 FROM information_schema.INNODB_FOREIGN WHERE REF_NAME=? LIMIT 1',[name])).length);
+    return '';
+  }
+  requireValid(ids.length===1 && ids[0].NAME===name && /^[1-9]\d*$/.test(ids[0].generation));
+  return String(ids[0].generation);
+}
+
+// MySQL commits each DDL independently. Never drop a previously created table
+// or retry a statement whose acknowledgement could have been lost.
+export async function mysqlSchemaCycle(options:ConnectionOptions,req:CycleRequest,signal:AbortSignal):Promise<CycleResult> {
+  const {database,members}=req;
+  const statuses:Extract<CycleResult,{kind:'partial'}>['statuses']=Array(2*members.length).fill('not-run');
+  let step=0,lost=false;
+  const db=await mysql.createConnection({...options,database,multipleStatements:false}).catch(()=>{throw Error(unavailable);});
+  const cancel=()=>db.destroy();
+  db.on('error',()=>{lost=true;});
+  db.on('end',()=>{lost=true;});
+  signal.addEventListener('abort',cancel,{once:true});
+  const check=()=>{signal.throwIfAborted();requireValid(!lost);};
+  const ddl=async(sql:string)=>{
+    check();
+    statuses[step]='unknown';
+    const [result]=await db.query<ResultSetHeader>({sql,timeout:30000});
+    check();
+    requireValid(result.warningStatus===0);
+  };
+  const applied=()=>{check();statuses[step++]='applied';};
+  const probe=async({table,definition,expected}:CycleMember)=>{
+    check();
+    const proof=await missing(db,{action:'probe',database,table,definition},true);
+    requireValid(proof.identity===expected);
+    await generation(db,database,table,true);
+  };
+  try {
+    check();
+    await db.query('SET SESSION lock_wait_timeout=10, SESSION innodb_lock_wait_timeout=10, SESSION sql_quote_show_create=1');
+    for(const member of members) await probe(member);
+    check();
+    if(req.action==='probe')return {kind:'ready'};
+
+    const names=new Set(members.map(m=>m.table));
+    const generations=new Map<string,string>();
+    const verifyId=async(table:string,changed=false)=>{
+      const current=await generation(db,database,table);
+      requireValid(changed || !generations.has(table) || current===generations.get(table));
+      generations.set(table,current);
+    };
+    const parents=async()=>{
+      await verifyParents(db,req);
+      for(const p of req.parents)await verifyId(p.table);
+    };
+    const inspect=async({table,definition}:CycleMember,complete:boolean,changed=false)=>{
+      check();
+      const actual=await inspectLocked(db,{action:'reference',database,table},true);
+      const wanted=complete?definition:{...definition,foreignKeys:definition.foreignKeys.filter(k=>
+        k.table===table || !names.has(k.table))};
+      requireValid(isDeepStrictEqual(actual.definition,wanted));
+      await verifyId(table,changed);
+      return {table,identity:actual.identity,definition:actual.definition,rows:0 as const};
+    };
+
+    for(const member of members) {
+      // Recheck absence after previous implicit commits. The CREATE has no
+      // IF NOT EXISTS, so losing a race must stop the whole group.
+      await probe(member);
+      if(req.parents.length) {
+        await db.query('START TRANSACTION READ ONLY');
+        await parents();
+        await db.rollback();
+      }
+      await ddl(member.sql);
+      await db.query('START TRANSACTION READ ONLY');
+      await inspect(member,false);
+      await parents();
+      await db.rollback();
+      applied();
+    }
+    // ALTER can release table locks. Reacquire and recheck the entire set
+    // before every ALTER. START TRANSACTION would release these locks.
+    const locked=[...members.map(m=>qualifyTable(m.table,'mysql',database)+' WRITE'),
+      ...req.parents.map(p=>qualifyTable(p.table,'mysql',database)+' READ')];
+    check();
+    await db.query('SET SESSION autocommit=0');
+    const tables=[];
+    for(const [index,member] of members.entries()) {
+      check();
+      await db.query({sql:'LOCK TABLES '+locked.join(', '),timeout:15000});
+      await parents();
+      for(const [i,m] of members.entries())await inspect(m,i<index);
+      requireValid(member.alterSql);
+      await ddl(member.alterSql);
+      // InnoDB may rebuild this table (new TABLE_ID). Every other
+      // generation and every external parent must remain unchanged.
+      await parents();
+      for(const [i,m] of members.entries()) {
+        const result=await inspect(m,i<=index,i===index);
+        if(i===index)tables.push(result);
+      }
+      applied();
+    }
+    return {kind:'created',tables};
+  } catch {
+    if(req.action==='probe') {
+      signal.throwIfAborted();
+      throw Error(unavailable);
+    }
+    if(statuses[step]==='not-run')statuses[step]='failed';
+    return {kind:'partial',statuses};
+  } finally {
+    signal.removeEventListener('abort',cancel);
+    // This private connection owns all the locks, no pooled session is reused.
     db.destroy();
   }
 }

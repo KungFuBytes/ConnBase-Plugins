@@ -29,7 +29,8 @@ import { schemaDigest, schemaRequest, withSchemaWork, type SqlSchemaSession } fr
 import { checkReplacementValues, replacementIdentity } from './replaceTable';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../../drivers/schemaCreate';
-import { createSqlite } from './schemaCreate';
+import { cycleRequest, rolledBackCycle, type SqlSchemaCycle } from '../../drivers/schemaCycle';
+import { createSqlite, createSqliteCycle } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../../drivers/catalogSearch';
 import { sqliteCatalog, visibleObjects } from './catalog';
 import path from 'node:path';
@@ -127,7 +128,8 @@ export class SqliteAdapter implements SqlAdapter {
         'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}),
-      ...(!this.readOnly && config.type === 'sqlite' && {'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows}) };
+      ...(!this.readOnly && config.type === 'sqlite' && { 'sql.verified-replace': this.replaceTable,
+        'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }) };
   }
 
   async connect(): Promise<void> {
@@ -248,11 +250,13 @@ export class SqliteAdapter implements SqlAdapter {
   // sql.js export reopens a database. Never export a preview or a no-op, and publish
   // a modified copy only after all of the caller's verification and file checks pass.
   private async structureWork<T>(database: string, parent: AbortSignal,
-    work: (current: () => SqlJsDatabase, write: (sql: string, args?: unknown[]) => number, signal: AbortSignal) => Promise<T>) {
+    work: (current: () => SqlJsDatabase, write: (sql: string, args?: unknown[]) => number, signal: AbortSignal) => Promise<T>,
+    discarded?:()=>void) {
     return this.exclusive(parent, async (original, signal) => {
       this.checkStructureSession(original, database);
       const SQL = await loadSqlJs();
       let db = original;
+      let publishing = false;
       const write = (sql: string, args?: unknown[]) => {
         signal.throwIfAborted();
         if (this.readOnly) throw Error('只读连接不能修改表结构。');
@@ -271,13 +275,19 @@ export class SqliteAdapter implements SqlAdapter {
         this.verifyFileStamp();
         if (db === original) return result;
         db.run('COMMIT');
+        publishing = true;
         this.saveToDisk(db);
         this.db = db;
         try { original.close(); }
         catch { throw new SqliteSessionError('提交结果未知，请先核对目标表。'); }
         return result;
       } finally {
-        if (db !== original && this.db !== db) db.close();
+        if (db !== original && this.db !== db) {
+          db.close();
+          // saveToDisk can fail after replacing the file. Only signal a
+          // discarded copy if publication had not even been attempted.
+          if (!publishing) discarded?.();
+        }
       }
     });
   }
@@ -298,6 +308,22 @@ export class SqliteAdapter implements SqlAdapter {
       signal.throwIfAborted();
       return createSqlite(req, this.schemaStorage(), this.createGeneration, current, write);
     });
+  };
+
+  private schemaCycle: SqlSchemaCycle = async (input, parent) => {
+    const req=cycleRequest('sqlite',input,this.readOnly);
+    let complete=0,discarded=false;
+    try {
+      return await this.structureWork(req.database,parent,async (current,write,signal)=>{
+        signal.throwIfAborted();
+        requireUtf8(current());
+        return createSqliteCycle(req,this.schemaStorage(),this.createGeneration,current,write,signal,
+          ()=>{complete++;});
+      },()=>{discarded=true;});
+    } catch (error) {
+      if (discarded) return rolledBackCycle(req.members.length,complete);
+      throw error;
+    }
   };
 
   private schemaSession: SqlSchemaSession = async (input, work, parent) => {

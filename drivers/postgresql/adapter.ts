@@ -32,7 +32,8 @@ import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifie
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { lockedSchemaWork, postgresBatchIdentity, runDesignerDDL, designerStatements } from './schemaSession';
 import { createRequest, type CreateResult, type SqlSchemaCreate } from '../schemaCreate';
-import { postgresCreate } from './schemaCreate';
+import { cycleRequest, rolledBackCycle, type CycleResult, type SqlSchemaCycle } from '../schemaCycle';
+import { postgresCreate, postgresCycle } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
 import { postgresCatalog } from './catalog';
 import { Client, Pool, types, type PoolConfig } from 'pg';
@@ -79,13 +80,13 @@ export class PostgresAdapter implements SqlAdapter {
         'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows,
-        'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows }),
+        'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
 
   private async transactionSession(database: string, parent: AbortSignal, readOnly: boolean,
-    work: (db: Client, signal: AbortSignal) => Promise<void>) {
+    work: (db: Client, signal: AbortSignal) => Promise<void>, rolledBack?:()=>void) {
     return withCancellation(this.running,parent,async signal => {
       if (!readOnly && this.readOnly) throw Error('只读连接不能写入。');
       this.getPool(database);
@@ -104,7 +105,10 @@ export class PostgresAdapter implements SqlAdapter {
           signal.throwIfAborted();
           if (lost) throw Error('服务端会话已断开。');
         } catch (error) {
-          if (!closing && !lost) await db.query('ROLLBACK').catch(() => {});
+          if (!closing && !lost) {
+            const response=await db.query('ROLLBACK').catch(()=>undefined);
+            if (response?.command==='ROLLBACK') rolledBack?.();
+          }
           throw error;
         }
         signal.removeEventListener('abort',close);
@@ -128,21 +132,41 @@ export class PostgresAdapter implements SqlAdapter {
       (db, signal) => lockedSchemaWork(db, req, work, signal));
   };
 
-  private schemaCreate: SqlSchemaCreate = async (input, parent) => {
-    const req = createRequest('postgresql', input, this.readOnly);
+  private async createSession<T extends CreateResult|CycleResult>(
+    req:{database:string;schema?:string;action:string}, parent:AbortSignal,
+    work:(db:Client,signal:AbortSignal)=>Promise<T>, rolledBack?:()=>void) {
     if ((this.config.database && req.database !== this.config.database) || /^(pg_|information_schema$)/i.test(req.schema!)) {
       throw Error('请选择当前 PostgreSQL 连接中的用户 Schema。');
     }
-    let result: CreateResult | undefined;
+    let result:T|undefined;
     try {
       await this.transactionSession(req.database, parent, req.action !== 'create', async (db, signal) => {
-        result = await postgresCreate(db, req, signal);
-      });
+        result = await work(db,signal);
+      },rolledBack);
       return result!;
     } catch (error) {
       if (error instanceof Error && error.message === '提交结果未知，请先核对目标表。') throw error;
       parent.throwIfAborted();
       throw Error('无法核实或创建 PostgreSQL 空表，请检查权限、名称冲突及表定义。');
+    }
+  }
+
+  private schemaCreate: SqlSchemaCreate = async (input, parent) => {
+    const req = createRequest('postgresql', input, this.readOnly);
+    return this.createSession(req,parent,(db,signal)=>postgresCreate(db,req,signal));
+  };
+
+  private schemaCycle: SqlSchemaCycle = async (input, parent) => {
+    const req = cycleRequest('postgresql',input,this.readOnly);
+    let complete=-1,rolledBack=false;
+    try {
+      return await this.createSession(req,parent,
+        (db,signal)=>postgresCycle(db,req,signal,count=>{complete=count;}),
+        ()=>{rolledBack=true;});
+    } catch (error) {
+      // A lost connection or missing COMMIT acknowledgement cannot prove rollback.
+      if (rolledBack && complete>=0) return rolledBackCycle(req.members.length*2,complete);
+      throw error;
     }
   };
 
@@ -198,12 +222,12 @@ export class PostgresAdapter implements SqlAdapter {
       }, signal, 'replace'));
   };
 
-  private async verifyMergeTable(db:Client, target:string, keys:string[]) {
+  private async verifyMergeTable(db:Client, target:string, keys:string[],updating:boolean) {
     const unsafe = await db.query(
       "SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=$1::regclass AND (NOT tgisinternal OR tgenabled NOT IN ('O','A')) " +
       'UNION ALL SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class=$1::regclass ' +
       'UNION ALL SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=$1::regclass OR inhrelid=$1::regclass ' +
-      "UNION ALL SELECT 1 FROM pg_catalog.pg_constraint WHERE confrelid=$1::regclass AND confupdtype IN ('c','n','d') " +
+      (updating ? "UNION ALL SELECT 1 FROM pg_catalog.pg_constraint WHERE confrelid=$1::regclass AND confupdtype IN ('c','n','d') " : '') +
       "UNION ALL SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=$1::regclass AND attgenerated<>'' LIMIT 1", [target]);
     if (unsafe.rows.length) throw Error('不支持带触发器、重写规则、继承、级联更新或生成列的目标表。');
     const pk = await db.query(verifiedPrimaryKeySql, [target]);
@@ -222,7 +246,7 @@ export class PostgresAdapter implements SqlAdapter {
       if (inspect) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await db.query('SET LOCAL search_path = pg_catalog');
       await db.query("SET LOCAL lock_timeout = '10s'");
-      const ordered = tables.map(t=>({target:qualifyTable(t.table,'postgresql',database,schema),keys:t.keys,table:t.table}))
+      const ordered = tables.map(t=>({target:qualifyTable(t.table,'postgresql',database,schema),keys:t.keys,table:t.table,mode:t.mode}))
         .sort((a,b)=>a.target<b.target?-1:a.target>b.target?1:0);
       for (const {target} of ordered) {
         signal.throwIfAborted();
@@ -231,8 +255,8 @@ export class PostgresAdapter implements SqlAdapter {
       const role = await db.query("SELECT current_setting('session_replication_role') AS role");
       if (role.rows[0]?.role!=='origin') throw Error('无法确认 PostgreSQL 外键检查已启用。');
       const revisions:string[]=[];
-      for (const {target,keys,table} of ordered) {
-        await this.verifyMergeTable(db,target,keys);
+      for (const {target,keys,table,mode} of ordered) {
+        await this.verifyMergeTable(db,target,keys,mode==='update'||mode==='upsert');
         revisions.push(await postgresBatchIdentity(db,{database,schema,table,write:!inspect}));
       }
       digest=batchDigest(tables,revisions,operation);
@@ -258,7 +282,7 @@ export class PostgresAdapter implements SqlAdapter {
       const target = qualifyTable(req.table, 'postgresql', req.database, req.schema);
       if (req.preview) await db.query('SELECT 1 FROM ' + target + ' LIMIT 0');
       else await db.query('LOCK TABLE ' + target + ' IN ROW EXCLUSIVE MODE');
-      await this.verifyMergeTable(db,target,req.keys);
+      await this.verifyMergeTable(db,target,req.keys,req.mode==='update'||req.mode==='upsert');
       await mergeBatches('postgresql', req, produce, observe, signal, {
         async select(text, values) {
           return (await db.query({ text, values, rowMode:'array', types:transferTypes })).rows;

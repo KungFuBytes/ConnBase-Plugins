@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Database } from 'sql.js';
 import { quoteIdent, type TableStructure } from '../../sdk/driver';
-import { createStatements, validateParent, type CreateAction, type CreateDefault, type CreateDefinition,
+import { createStatements, validateParent, type CreateAction, type CreateDefault, type CreateDefinition, type CreateParent,
   type CreateRequest, type CreateResult } from '../../drivers/schemaCreate';
+import type { CycleRequest, CycleResult } from '../../drivers/schemaCycle';
 import { schemaDigest, schemaName } from '../../drivers/schemaSession';
 import { inspectSqliteDetails } from './schemaSession';
 
@@ -249,37 +250,73 @@ export function createSqlite(req: CreateRequest, storage: string, generation: st
   if (identity !== req.expected || sql !== req.sql || JSON.stringify(req.indexSql) !== JSON.stringify(indexSql)) {
     throw Error('SQLite 建表范围或语句已变化，请重新预览。');
   }
-  // createRequest has already checked the distinct parent list and each
-  // referenced key against its proof. Verify that proof on the live database.
-  // New-table proofs use a separate receipt and still require an empty parent.
-  const receipt = (identity: string) => schemaDigest('sqlite-created', generation, identity);
-  for (const parent of req.parents) {
-    const actual = source(current(), {database:req.database,table:parent.table}, storage);
+  verifyParents(current(), req.database, req.parents, storage, generation);
+  write(sql);
+  for (const statement of indexSql) write(statement);
+  return created(current(), req, storage, generation);
+}
+
+function verifyParents(db:Database,database:string,parents:CreateParent[],storage:string,generation:string) {
+  for (const parent of parents) {
+    const actual = source(db, {database,table:parent.table}, storage);
     const matches = parent.kind === 'existing'
-      ? actual.identity === parent.identity && referenceRevision(actual.revision) === parent.revision
-      : receipt(actual.identity) === parent.identity;
+      ? actual.identity === parent.identity && schemaDigest('sqlite-reference',generation,actual.revision) === parent.revision
+      : schemaDigest('sqlite-created',generation,actual.identity) === parent.identity;
     if (!matches || !isDeepStrictEqual(actual.definition,parent.definition)) {
       throw Error('SQLite 外键父表已变化，请重新预览。');
     }
-    if (parent.kind === 'created' && exists(current(), 'SELECT 1 FROM main.' + quoteIdent(parent.table,'sqlite') + ' LIMIT 1')) {
+    if (parent.kind === 'created' && exists(db, 'SELECT 1 FROM main.' + quoteIdent(parent.table,'sqlite') + ' LIMIT 1')) {
       throw Error('SQLite 外键父表已非空，请核对后重新预览。');
     }
   }
-  // structureWork executes these on one private copy and publishes only after verification.
-  write(sql);
-  for (const statement of indexSql) write(statement);
-  const actual = source(current(), req, storage);
+}
+
+function created(db:Database,req:Scope & {sql:string;indexSql:string[]},storage:string,generation:string) {
+  const actual = source(db, req, storage);
   const observed = createStatements('sqlite', req, actual.definition);
-  const count = current().exec('SELECT count(*) FROM main.' + quoteIdent(req.table, 'sqlite'));
-  if (observed.sql !== sql || JSON.stringify(observed.indexSql) !== JSON.stringify(indexSql) ||
+  const count = db.exec('SELECT count(*) FROM main.' + quoteIdent(req.table, 'sqlite'));
+  if (observed.sql !== req.sql || !isDeepStrictEqual(observed.indexSql,req.indexSql) ||
       count[0]?.values[0]?.[0] !== 0) {
     throw Error('新建 SQLite 表的结构或行数不符，未提交。');
   }
   // Ask SQLite to resolve the keys after all independent unique indexes exist.
   // Only inspect the newly created empty table, never scan unrelated rows.
-  if (req.definition.foreignKeys.length &&
-      current().exec('PRAGMA main.foreign_key_check(' + quoteIdent(req.table,'sqlite') + ')').length) {
+  if (actual.definition.foreignKeys.length &&
+      db.exec('PRAGMA main.foreign_key_check(' + quoteIdent(req.table,'sqlite') + ')').length) {
     throw Error('新建 SQLite 表外键校验失败，未提交。');
   }
-  return { kind: 'created', identity: receipt(actual.identity), definition: actual.definition, rows: 0 };
+  return { kind: 'created' as const, identity: schemaDigest('sqlite-created',generation,actual.identity),
+    definition: actual.definition, rows: 0 as const };
+}
+
+export function createSqliteCycle(req:CycleRequest, storage:string, generation:string, current:()=>Database,
+  write:(sql:string)=>void, signal:AbortSignal,completed:()=>void):CycleResult {
+  const {database,members}=req;
+  if (current().exec('PRAGMA foreign_keys')[0]?.values[0]?.[0]!==1) throw Error('请先启用 SQLite 外键检查。');
+  // Each incoming-key check must see the original catalog, before any sibling
+  // introduces an intentional forward reference to a table that is still absent.
+  for (const {table,definition,expected,sql,indexSql} of members) {
+    signal.throwIfAborted();
+    const proof=createSqlite({database,table,definition,action:'probe'},storage,generation,current,write);
+    if (proof.kind!=='missing' || proof.identity!==expected || proof.sql!==sql || !isDeepStrictEqual(proof.indexSql,indexSql))
+      throw Error('SQLite 目标表或索引范围已变化，请重新预览。');
+  }
+  if (req.action==='probe') return {kind:'ready'};
+  verifyParents(current(),database,req.parents,storage,generation);
+  // SQLite can reference a sibling before it exists. Keep all inline constraints
+  // active and do not inspect the staged catalog until the last index is in place.
+  for (const member of members) {
+    write(member.sql);
+    for (const statement of member.indexSql) write(statement);
+    completed();
+  }
+  const db=current();
+  if (db.exec('PRAGMA foreign_keys')[0]?.values[0]?.[0]!==1) throw Error('无法核实 SQLite 外键检查。');
+  verifyParents(db,database,req.parents,storage,generation);
+  return {kind:'created',tables:members.map(member=>{
+    signal.throwIfAborted();
+    const {identity,definition,rows}=created(db,{database,...member},storage,generation);
+    if (!isDeepStrictEqual(definition,member.definition)) throw Error('新建 SQLite 表的定义不符，未提交。');
+    return {table:member.table,identity,definition,rows};
+  })};
 }

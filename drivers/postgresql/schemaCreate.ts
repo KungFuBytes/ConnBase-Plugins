@@ -4,6 +4,7 @@ import { qualifyTable, type ForeignKeyMeta } from '../../sdk/driver';
 import { createStatements, type CreateAction, type CreateDefault, type CreateDefinition, type CreateParent,
   type CreateForeignKey, type CreateRequest, type CreateResult } from '../schemaCreate';
 import { schemaDigest } from '../schemaSession';
+import type { CycleRequest, CycleResult } from '../schemaCycle';
 import { lockedSchemaWork } from './schemaSession';
 
 // The existing inspector supplies identity, revision, column order and ordered index keys.
@@ -149,7 +150,8 @@ function constant(type: string, expression: string | null): CreateDefault | null
   throw Error();
 }
 
-async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, parent?: CreateParent['kind']) {
+async function readTable(db: Client, req: Pick<CreateRequest,'action'|'database'|'schema'|'table'>,
+    signal: AbortSignal, parent?: CreateParent['kind']) {
   const { database, schema, table } = req;
   const target = qualifyTable(table, 'postgresql', database, schema);
   let result!: Extract<CreateResult, {kind:'source'}>;
@@ -194,7 +196,7 @@ async function readTable(db: Client, req: CreateRequest, signal: AbortSignal, pa
 // Prove the database and schema, not a global catalog revision. Creating a sibling table
 // must leave this proof valid. A missing name cannot be locked: CREATE itself is the arbiter.
 async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'source' | 'reference' }>,
-    statements: ReturnType<typeof createStatements>, occupied: boolean) {
+    statements: ReturnType<typeof createStatements>, occupied: boolean, alters = false) {
   const names = [req.table, ...req.definition.indexes.map(i => i.name), ...req.definition.uniqueConstraints.map(i => {
     if (i.name === null) throw Error();
     return i.name;
@@ -213,8 +215,9 @@ async function namespace(db: Client, req: Exclude<CreateRequest, { action: 'sour
       AND has_schema_privilege(n.oid,'CREATE') AND NOT pg_is_other_temp_schema(n.oid)
       AND NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtenabled<>'D'
                       AND (evttags IS NULL OR 'CREATE TABLE'=ANY(evttags)
-                           OR ($5::boolean AND 'CREATE INDEX'=ANY(evttags))))`,
-  [req.database, req.schema, req.table, names, names.length > 1, req.definition.foreignKeys.length > 0]);
+                           OR ($5::boolean AND 'CREATE INDEX'=ANY(evttags))
+                           OR ($7::boolean AND 'ALTER TABLE'=ANY(evttags))))`,
+  [req.database, req.schema, req.table, names, names.length > 1, req.definition.foreignKeys.length > 0, alters]);
   if (rows.length !== 1 || rows[0].occupied !== occupied ||
       rows[0].relations !== (occupied ? names.length : 0)) throw Error();
   const { dbid, namespace, nspowner, nspacl, role, started, port } = rows[0];
@@ -227,12 +230,26 @@ function sameStatements(a: ReturnType<typeof createStatements>, b: ReturnType<ty
   return a.sql === b.sql && a.indexSql.length === b.indexSql.length && a.indexSql.every((sql, i) => sql === b.indexSql[i]);
 }
 
-export async function postgresCreate(db: Client, req: CreateRequest, signal: AbortSignal): Promise<CreateResult> {
+async function prepare(db:Client) {
   // Both the deparser and the generated literals must treat backslashes as data.
   await db.query('SET LOCAL standard_conforming_strings = on');
   // node-postgres sends UTF-8 bytes. A different wire encoding can read back
   // those same bytes but leave a different string stored in the database.
   await db.query("SET LOCAL client_encoding = 'UTF8'");
+}
+
+async function verifyParents(db:Client, req:{database:string;schema?:string;parents:CreateParent[]}, signal:AbortSignal) {
+  for (const parent of req.parents) {
+    signal.throwIfAborted();
+    const actual = await readTable(db, {action:'create', database:req.database,schema:req.schema,table:parent.table},
+      signal,parent.kind);
+    if (actual.identity !== parent.identity || (parent.kind === 'existing' && actual.revision !== parent.revision) ||
+        !isDeepStrictEqual(actual.definition,parent.definition)) throw Error();
+  }
+}
+
+export async function postgresCreate(db: Client, req: CreateRequest, signal: AbortSignal): Promise<CreateResult> {
+  await prepare(db);
   if (req.action === 'source') return readTable(db, req, signal);
   if (req.action === 'reference') {
     const parent = await readTable(db, req, signal, 'existing');
@@ -248,12 +265,7 @@ export async function postgresCreate(db: Client, req: CreateRequest, signal: Abo
   // External parents can be missing at probe time. createRequest checks the
   // exact list and key mappings. Lock and compare every parent in this very
   // transaction before the first CREATE, retaining each lock until commit.
-  for (const parent of req.parents) {
-    signal.throwIfAborted();
-    const actual = await readTable(db, { ...req, table: parent.table }, signal, parent.kind);
-    if (actual.identity !== parent.identity || (parent.kind === 'existing' && actual.revision !== parent.revision) ||
-        !isDeepStrictEqual(actual.definition, parent.definition)) throw Error();
-  }
+  await verifyParents(db,req,signal);
   // The adapter holds one transaction through the entire sequence and the final inspection.
   for (const text of [statements.sql, ...statements.indexSql]) {
     signal.throwIfAborted();
@@ -268,4 +280,55 @@ export async function postgresCreate(db: Client, req: CreateRequest, signal: Abo
       await namespace(db, req, statements, true) !== proof) throw Error();
   signal.throwIfAborted();
   return { kind: 'created', identity, definition, rows: 0 };
+}
+
+// cycleRequest verifies the split CREATE and ALTER statements. The missing-name
+// proof is still bound to the full final definition, including every cyclic key.
+export async function postgresCycle(db:Client, req:CycleRequest, signal:AbortSignal,
+    progress:(completed:number)=>void):Promise<CycleResult> {
+  await prepare(db);
+  await db.query('SET LOCAL search_path = pg_catalog');
+  await db.query("SET LOCAL lock_timeout = '5s'");
+  const {database,schema,members}=req;
+  const catalog=members.map(({table,definition})=>{
+    const target={action:'probe' as const,database,schema,table,definition};
+    return {target,statements:createStatements('postgresql',target,definition)};
+  });
+  for (const [i,{target,statements}] of catalog.entries()) {
+    signal.throwIfAborted();
+    if (await namespace(db,target,statements,false,true)!==members[i].expected) throw Error();
+  }
+  if (req.action==='probe') return {kind:'ready'};
+  await verifyParents(db,req,signal);
+  const execute=async(text:string,command:'CREATE'|'ALTER')=>{
+    signal.throwIfAborted();
+    const query={text,queryMode:'extended'};
+    if ((await db.query(query)).command!==command) throw Error();
+  };
+  // Even independent UNIQUE indexes may supply the referenced key. Finish all
+  // tables and indexes before PostgreSQL resolves the deferred statements.
+  let complete=0;
+  progress(complete);
+  for (const {sql,indexSql} of members) {
+    await execute(sql,'CREATE');
+    for (const index of indexSql) await execute(index,'CREATE');
+    progress(++complete);
+  }
+  for (const {alterSql} of members) {
+    if (alterSql===null) throw Error();
+    await execute(alterSql,'ALTER');
+    progress(++complete);
+  }
+  await verifyParents(db,req,signal);
+  const tables:Extract<CycleResult,{kind:'created'}>['tables']=[];
+  for (const [i,{target,statements}] of catalog.entries()) {
+    signal.throwIfAborted();
+    const {table}=target;
+    const {identity,definition}=await readTable(db,{action:'create',database,schema,table},signal,'created');
+    if (!isDeepStrictEqual(definition,target.definition) ||
+        await namespace(db,target,statements,true,true)!==members[i].expected) throw Error();
+    tables.push({table,identity,definition,rows:0});
+  }
+  signal.throwIfAborted();
+  return {kind:'created',tables};
 }

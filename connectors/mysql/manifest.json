@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.mysql",
-  "version": "2.1.21",
+  "version": "2.1.22",
   "name": "MySQL",
   "description": "连接 MySQL 或 MariaDB 实例。",
   "author": "ConnBase",
@@ -29,6 +29,7 @@
           "sql.verified-merge",
           "sql.verified-replace",
           "sql.verified-batch",
+          "sql.schema-cycle",
           "sql.schema-session",
           "sql.schema-create",
           "sql.catalog-search"
