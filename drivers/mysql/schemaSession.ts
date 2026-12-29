@@ -4,19 +4,20 @@ import {
   schemaDigest, schemaName, schemaType, withSchemaWork,
   type SchemaInspection, type SchemaRequest, type SqlSchemaSession,
 } from '../schemaSession';
+import { verifyFields, type SqlAppendRequest } from '../tableStream';
 
 const unavailable = '无法完整核对 MySQL 基表、列、索引和约束，请检查版本、对象与权限。';
 const unknown = '提交结果未知，请先核对目标表。';
+const unsupportedColumns = '整表覆盖不支持自增列、生成列、不可见列或自动更新列。';
 
 const simpleNames = (names: string[]) => names.every(c => schemaName('mysql', c)) && new Set(names).size === names.length;
 
-async function inspect(db: Connection, req: SchemaRequest): Promise<SchemaInspection> {
+async function inspect(db: Connection, req: SchemaRequest, replacing = false): Promise<SchemaInspection> {
   const { database, table } = req;
   const target = qualifyTable(table, 'mysql', database);
   const catalog = async (sql: string) => (await db.execute<RowDataPacket[]>({ sql, timeout: 15000 }, [database, table]))[0];
   // Keep the metadata lock for the entire inspection. DDL itself implicitly commits, so
   // this lock is not a promise of atomicity between two consecutive deployment steps.
-  await db.query('START TRANSACTION READ ONLY');
   const [, visible] = await db.query('SELECT * FROM ' + target + ' LIMIT 0');
   const tables = await catalog(
     'SELECT TABLE_SCHEMA,TABLE_NAME,ENGINE,TABLE_TYPE,TABLE_COLLATION,@@server_uuid AS server_id ' +
@@ -32,6 +33,10 @@ async function inspect(db: Connection, req: SchemaRequest): Promise<SchemaInspec
     'CHARACTER_SET_NAME, COLLATION_NAME, GENERATION_EXPRESSION FROM information_schema.COLUMNS ' +
     'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION');
   const exposed = raw.filter(c => !/\bINVISIBLE\b/i.test(String(c.EXTRA)));
+  if (replacing && (exposed.length !== raw.length || raw.some(c =>
+    c.GENERATION_EXPRESSION !== '' || typeof c.EXTRA !== 'string' || /\b(auto_increment|on update)\b/i.test(c.EXTRA)))) {
+    throw Error(unsupportedColumns);
+  }
   if (!raw.length || visible.length !== exposed.length || visible.some((v,i) => v.name !== exposed[i].COLUMN_NAME)) {
     throw Error(unavailable);
   }
@@ -49,7 +54,6 @@ async function inspect(db: Connection, req: SchemaRequest): Promise<SchemaInspec
     'AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME AND r.TABLE_NAME=k.TABLE_NAME ' +
     'WHERE k.TABLE_SCHEMA=? AND k.TABLE_NAME=? AND k.REFERENCED_TABLE_NAME IS NOT NULL ' +
     'ORDER BY k.CONSTRAINT_NAME,k.ORDINAL_POSITION');
-  await db.rollback();
 
   const foreignKeys = foreign.map(r => ({
     name: String(r.CONSTRAINT_NAME), column: String(r.COLUMN_NAME), referencedSchema: String(r.REFERENCED_TABLE_SCHEMA),
@@ -96,6 +100,37 @@ async function inspect(db: Connection, req: SchemaRequest): Promise<SchemaInspec
     addableColumns, addableIndexes };
 }
 
+// The caller owns the transfer transaction and holds the table metadata lock.
+// A second START TRANSACTION here would implicitly commit that transaction.
+export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
+  const { database, table } = req;
+  const name = database + '/' + table;
+  const blocked = '无法核对 InnoDB 表身份、隔离级别或跨库外键，请检查 PROCESS 权限及目标表是否分区。';
+  const [ids] = await db.execute<RowDataPacket[]>(
+    'SELECT NAME, CAST(TABLE_ID AS CHAR) AS generation, DATABASE() AS db_name, ' +
+    '@@SESSION.transaction_isolation AS isolation_level, @@SESSION.foreign_key_checks AS foreign_checks, ' +
+    '@@SESSION.unique_checks AS unique_checks FROM information_schema.INNODB_TABLES WHERE NAME=?', [name])
+    .catch(() => { throw Error(blocked); });
+  const id = ids[0];
+  // Partition entries and escaped InnoDB dictionary names do not prove an exact match.
+  if (ids.length !== 1 || id.NAME !== name || !/^[1-9]\d*$/.test(id.generation) ||
+      id.db_name !== database || id.isolation_level !== 'REPEATABLE-READ' ||
+      String(id.foreign_checks) !== '1' || String(id.unique_checks) !== '1') throw Error(blocked);
+  const [links] = await db.execute<RowDataPacket[]>(
+    'SELECT 1 FROM information_schema.INNODB_FOREIGN WHERE FOR_NAME=? OR REF_NAME=? ' +
+    'UNION ALL SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE ' +
+    '(UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?) OR (CONSTRAINT_SCHEMA=? AND TABLE_NAME=?) LIMIT 1',
+    [name, name, database, table, database, table]).catch(() => { throw Error(blocked); });
+  if (links.length) throw Error('整表覆盖不支持入站或出站外键。');
+  const snapshot = await inspect(db, { database, table, write: false }, true).catch(error => {
+    if (error instanceof Error && error.message === unsupportedColumns) throw error;
+    throw Error(unavailable);
+  });
+  if (snapshot.structure.foreignKeys.length) throw Error('整表覆盖不支持入站或出站外键。');
+  verifyFields(snapshot.structure.columns.map(c => c.name).sort(), [...req.fields].sort());
+  return schemaDigest(snapshot.revision, id.generation);
+}
+
 export async function mysqlSchemaSession(options: ConnectionOptions, req: SchemaRequest,
   work: Parameters<SqlSchemaSession>[1], signal: AbortSignal) {
   const db = await mysql.createConnection({ ...options, database: req.database, multipleStatements: false })
@@ -112,7 +147,9 @@ export async function mysqlSchemaSession(options: ConnectionOptions, req: Schema
     const inspectTarget = async () => {
       if (lost) throw Error(unavailable);
       try {
+        await db.query('START TRANSACTION READ ONLY');
         const snapshot = await inspect(db, req);
+        await db.rollback();
         checked = true;
         return snapshot;
       } catch { throw Error(unavailable); }

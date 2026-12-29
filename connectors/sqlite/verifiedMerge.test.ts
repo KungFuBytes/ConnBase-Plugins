@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { ConnectionConfig } from '../../sdk/driver';
 import type { SqlRowStream, SqlVerifiedMerge } from '../../drivers/tableStream';
+import type { SqlVerifiedReplace } from '../../drivers/verifiedReplace';
 import { SqliteAdapter } from './adapter';
 
 vi.mock('sql.js/dist/sql-wasm.wasm?url&inline', async () => {
@@ -34,6 +35,45 @@ async function fixture(filePath = ':memory:', readOnly = false) {
 describe('SQLite streaming source', () => {
   const query = { database: 'main', sql: 'SELECT id, value FROM main.items', fields: ['id','value'] };
   const committed = { ...query, requireCommitted: true };
+  const projected = { ...query, sql: "SELECT id, CASE WHEN typeof(value)='text' THEN hex(value) ELSE value END AS value FROM main.items" };
+
+  it.each([['UTF-16le','496C'],['UTF-16be','6C49']])('rejects ambiguous bytes from %s before streaming', async (encoding, hex) => {
+    const { run, stream, close } = await fixture();
+    try {
+      await run("PRAGMA encoding='" + encoding + "'");
+      await run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      await run("INSERT INTO items VALUES (1,'汉')");
+      // Both byte sequences are also valid UTF-8, but decode to unrelated ASCII.
+      expect(await run('SELECT value,hex(value) AS bytes FROM items')).toEqual([{ value: '汉', bytes: hex }]);
+      const push = vi.fn(ignore);
+      await expect(stream(committed, push, signal)).rejects.toThrow(/UTF-8/);
+      await expect(stream(projected, push, signal)).rejects.toThrow(/UTF-8/);
+      await expect(stream(query, push, signal)).rejects.toThrow(/UTF-8/);
+      expect(push).not.toHaveBeenCalled();
+      expect(await run('SELECT * FROM items')).toEqual([{ id: 1, value: '汉' }]);
+    } finally { await close(); }
+  });
+
+  it.each(['UTF-16le','UTF-16be'])('does not review or change a %s target', async encoding => {
+    const { adapter, run, merge, close } = await fixture();
+    try {
+      await run("PRAGMA encoding='" + encoding + "'");
+      await run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      await run("INSERT INTO items VALUES (1,'汉')");
+      const replace = adapter.capabilities['sql.verified-replace'] as SqlVerifiedReplace;
+      const observe = vi.fn(ignore), review = vi.fn(async () => undefined), verified = vi.fn();
+      const { mode, ...target } = request;
+      for (const preview of [true, false]) {
+        await expect(merge({ ...target, mode, preview }, async push => push([{ id: 1, value: 'new' }]), observe, signal))
+          .rejects.toThrow(/UTF-8/);
+        await expect(replace({ ...target, preview }, review, verified, signal)).rejects.toThrow(/UTF-8/);
+      }
+      expect(observe).not.toHaveBeenCalled();
+      expect(review).not.toHaveBeenCalled();
+      expect(verified).not.toHaveBeenCalled();
+      expect(await run('SELECT * FROM items')).toEqual([{ id: 1, value: '汉' }]);
+    } finally { await close(); }
+  });
   it.each([false, true])('refuses a stale preview or an external write during the last push (readOnly=%s)', async readOnly => {
     const dir = await mkdtemp(join(tmpdir(), 'connbase-stream-'));
     const file = join(dir, 'source.sqlite');

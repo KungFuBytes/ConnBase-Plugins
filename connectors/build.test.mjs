@@ -42,11 +42,14 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     assert.equal(typeof db.capabilities?.['sql.catalog-search'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-merge'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-merge'] === 'function', canMerge);
+    assert.equal(runtime.profile.capabilities.includes('sql.verified-replace'), canMerge);
+    assert.equal(typeof db.capabilities?.['sql.verified-replace'] === 'function', canMerge);
     if (canMerge) {
       const read = mod.exports.createAdapter({
         type: entry.name, readOnly: true, host: '127.0.0.1', ssl: {enabled: false}, ssh: {enabled: false},
       }, '127.0.0.1', runtime.defaultPort, false);
       assert.equal(read.capabilities['sql.verified-merge'], undefined);
+      assert.equal(read.capabilities['sql.verified-replace'], undefined);
       assert.equal(typeof read.capabilities['sql.schema-session'], 'function');
       assert.equal(typeof read.capabilities['sql.schema-create'], 'function');
       assert.equal(typeof read.capabilities['sql.catalog-search'], 'function');

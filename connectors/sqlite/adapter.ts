@@ -23,7 +23,9 @@ import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
 import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
+import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../../drivers/verifiedReplace';
 import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
+import { checkReplacementValues, replacementIdentity } from './replaceTable';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../../drivers/schemaCreate';
 import { createSqlite } from './schemaCreate';
@@ -38,6 +40,14 @@ let sqlJsPromise: Promise<SqlJsStatic> | null = null;
 class SqliteSessionError extends Error {}
 
 type SqliteStreamRequest = Parameters<SqlRowStream>[0] & { requireCommitted?: boolean };
+
+// hex(TEXT) returns bytes in the main database encoding. UTF-16 bytes can be
+// valid UTF-8 for an entirely different value, so a strict decoder alone is insufficient.
+function requireUtf8(db: SqlJsDatabase) {
+  if (db.exec('PRAGMA main.encoding')[0]?.values[0]?.[0] !== 'UTF-8') {
+    throw new SqliteSessionError('仅支持 UTF-8 编码的 SQLite 数据库，请先核对主库编码。');
+  }
+}
 
 // export() reopens only main. A temporary object can shadow a table in main,
 // so a copied statement could silently resolve its target to another table.
@@ -115,7 +125,8 @@ export class SqliteAdapter implements SqlAdapter {
       ...(config.type === 'sqlite' && { 'sql.schema-session': this.schemaSession, 'sql.schema-create': this.schemaCreate,
         'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
-      ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}) };
+      ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}),
+      ...(!this.readOnly && config.type === 'sqlite' && {'sql.verified-replace': this.replaceTable}) };
   }
 
   async connect(): Promise<void> {
@@ -206,6 +217,7 @@ export class SqliteAdapter implements SqlAdapter {
   private streamRows: SqlRowStream = (req: SqliteStreamRequest, push, parent) => this.exclusive(parent, async (db, signal) => {
     assertReadOnlySql(req.sql,'sqlite');
     this.verifyFileStamp();
+    requireUtf8(db);
     if (req.requireCommitted) {
       if (inTransaction(db)) throw new SqliteSessionError('传输前请先提交或回滚当前 SQLite 事务。');
       if (this.unsavedChanges) throw new SqliteSessionError('SQLite 存在未保存的更改，请核对源文件后重新连接。');
@@ -235,12 +247,12 @@ export class SqliteAdapter implements SqlAdapter {
   // sql.js export reopens a database. Never export a preview or a no-op, and publish
   // a modified copy only after all of the caller's verification and file checks pass.
   private async structureWork<T>(database: string, parent: AbortSignal,
-    work: (current: () => SqlJsDatabase, write: (sql: string) => void, signal: AbortSignal) => Promise<T>) {
+    work: (current: () => SqlJsDatabase, write: (sql: string, args?: unknown[]) => number, signal: AbortSignal) => Promise<T>) {
     return this.exclusive(parent, async (original, signal) => {
       this.checkStructureSession(original, database);
       const SQL = await loadSqlJs();
       let db = original;
-      const write = (sql: string) => {
+      const write = (sql: string, args?: unknown[]) => {
         signal.throwIfAborted();
         if (this.readOnly) throw Error('只读连接不能修改表结构。');
         if (db === original) {
@@ -248,8 +260,9 @@ export class SqliteAdapter implements SqlAdapter {
           db = cloneDb(original, SQL);
           db.run('BEGIN IMMEDIATE');
         }
-        const statement = db.prepare(sql);
+        const statement = db.prepare(sql, args);
         try { statement.step(); } finally { statement.free(); }
+        return db.getRowsModified();
       };
       try {
         const result = await work(() => db, write, signal);
@@ -307,6 +320,35 @@ export class SqliteAdapter implements SqlAdapter {
     });
   };
 
+  private replaceTable: SqlVerifiedReplace = async (input, review, verified, parent) => {
+    if (this.readOnly) throw Error('只读连接不能替换目标表。');
+    const req = replaceRequest(input, 'sqlite');
+    await this.structureWork(req.database, parent, async (current, write, signal) => {
+      requireUtf8(current());
+      const identity = replacementIdentity(current(), req, this.schemaStorage());
+      checkReplacementValues(current(), req);
+      const bind = (args: unknown[]) => args.map(v => typeof v === 'boolean' ? Number(v) : v);
+      await replaceRows('sqlite', req, identity, review, () => {
+        signal.throwIfAborted();
+        this.verifyFileStamp();
+        verified();
+      }, signal, {
+        async select(sql, args) {
+          const stmt = current().prepare(sql, bind(args));
+          try {
+            const rows: unknown[][] = [];
+            while (stmt.step()) rows.push(stmt.get());
+            return rows;
+          } finally { stmt.free(); }
+        },
+        async write(sql, args) {
+          if (req.preview) throw Error('预览不能写入。');
+          return write(sql, bind(args));
+        },
+      });
+    });
+  };
+
   private appendRows: SqlVerifiedAppend = (req,produce,parent) => this.exclusive(parent,async (original,signal) => {
     if (this.readOnly) throw Error('只读连接不能写入。');
     // sql.js export closes its database. Work in a private copy until both
@@ -342,6 +384,7 @@ export class SqliteAdapter implements SqlAdapter {
     return this.exclusive(parent, async (original, signal) => {
       if (this.readOnly) throw Error('只读连接不能合并。');
       this.verifyFileStamp();
+      requireUtf8(original);
       if (req.preview) {
         requireStandalone(original);
         if (inTransaction(original)) throw new SqliteSessionError('请先结束当前 SQL 事务。');

@@ -29,8 +29,9 @@ import { createConnection } from 'mysql2';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
+import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
-import { mysqlSchemaSession } from './schemaSession';
+import { mysqlReplacementIdentity, mysqlSchemaSession } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
 import { mysqlSchemaCreate } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
@@ -39,6 +40,13 @@ import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
 export type { RowDataPacket } from 'mysql2/promise';
+
+type TargetJob =
+  | { kind: 'append'; req: SqlAppendRequest; produce: Parameters<SqlVerifiedAppend>[1] }
+  | { kind: 'merge'; req: Parameters<SqlVerifiedMerge>[0]; produce: Parameters<SqlVerifiedMerge>[1];
+      observe: Parameters<SqlVerifiedMerge>[2] }
+  | { kind: 'replace'; req: Parameters<SqlVerifiedReplace>[0]; review: Parameters<SqlVerifiedReplace>[1];
+      verified: Parameters<SqlVerifiedReplace>[2] };
 
 const SYSTEM_MYSQL_DBS = new Set([
   'information_schema',
@@ -70,7 +78,8 @@ export class MysqlAdapter implements SqlAdapter {
       ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession, 'sql.schema-create': this.schemaCreate,
         'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
-      ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows }),
+      ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows,
+        'sql.verified-replace': this.replaceTable }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -358,21 +367,31 @@ export class MysqlAdapter implements SqlAdapter {
   };
 
   private appendRows: SqlVerifiedAppend = (req, produce, parent) =>
-    this.transferTarget(req, produce, parent);
+    this.transferTarget({ kind: 'append', req, produce }, parent);
+
+  private replaceTable: SqlVerifiedReplace = async (input, review, verified, parent) => {
+    const req = replaceRequest(input, 'mysql');
+    if (this.readOnly || this.config.type !== 'mysql' || !this.controlOptions ||
+        (this.config.database && this.config.database !== req.database)) {
+      throw Error('请选择当前可写连接对应的数据库。');
+    }
+    schemaRequest('mysql', { database: req.database, table: req.table, write: true }, this.readOnly);
+    await this.transferTarget({ kind: 'replace', req, review, verified }, parent);
+  };
 
   private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
     if (this.config.type !== 'mysql') throw Error('当前连接不能合并。');
     const req = mergeRequest(input, 'mysql');
-    await this.transferTarget(req, produce, parent, { req, observe });
+    await this.transferTarget({ kind: 'merge', req, produce, observe }, parent);
   };
 
-  private transferTarget(req: SqlAppendRequest, produce: Parameters<SqlVerifiedAppend>[1], parent: AbortSignal,
-    merge?: { req: Parameters<SqlVerifiedMerge>[0]; observe: Parameters<SqlVerifiedMerge>[2] }) {
-    return withCancellation(this.running, parent, signal => this.runTransfer(req, produce, signal, merge));
+  private transferTarget(job: TargetJob, parent: AbortSignal) {
+    return withCancellation(this.running, parent, signal => this.runTransfer(job, signal));
   }
 
-  private async runTransfer(req: SqlAppendRequest, produce: Parameters<SqlVerifiedAppend>[1], signal: AbortSignal,
-    merge?: { req: Parameters<SqlVerifiedMerge>[0]; observe: Parameters<SqlVerifiedMerge>[2] }) {
+  private async runTransfer(job: TargetJob, signal: AbortSignal) {
+    const { req } = job;
+    const preview = job.kind !== 'append' && job.req.preview;
     this.ensurePool();
     if (this.readOnly) throw Error('只读连接不能写入。');
     const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false,jsonStrings:true});
@@ -384,24 +403,27 @@ export class MysqlAdapter implements SqlAdapter {
     try {
       signal.throwIfAborted();
       const target = qualifyTable(req.table,'mysql',req.database);
-      if (merge && !merge.req.preview) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-      if (merge?.req.preview) await db.query('START TRANSACTION READ ONLY');
+      if (job.kind === 'replace') {
+        await db.query('SET SESSION lock_wait_timeout=10, innodb_lock_wait_timeout=10');
+        await db.query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      } else if (job.kind === 'merge' && !preview) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      if (preview) await db.query('START TRANSACTION READ ONLY');
       else await db.beginTransaction();
-      await db.query('SELECT 1 FROM '+target+' LIMIT 0');
+      await db.query('SELECT 1 FROM '+target+' LIMIT 0' + (job.kind === 'replace' && !preview ? ' FOR UPDATE' : ''));
       const [meta] = await db.execute<RowDataPacket[]>(
         'SELECT ENGINE, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?',
         [req.database,req.table]);
       if (meta.length !== 1 || meta[0].ENGINE !== 'InnoDB' || meta[0].TABLE_TYPE !== 'BASE TABLE') {
         throw Error('仅支持 InnoDB 基表。');
       }
-      await this.verifyNoTriggers(db, req);
-      if (merge) await this.verifyMergeTarget(db, req);
+      await this.verifyNoTriggers(db, req, job.kind === 'replace');
+      if (job.kind === 'merge') await this.verifyMergeTarget(db, req);
       const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
       const primary = indexes.filter(r => r.Key_name === 'PRIMARY');
-      if (merge && primary.some(r => !r.Column_name || r.Sub_part != null)) throw Error('不支持前缀或表达式主键。');
+      if (job.kind !== 'append' && primary.some(r => !r.Column_name || r.Sub_part != null)) throw Error('不支持前缀或表达式主键。');
       verifyFields(primary.map(r => String(r.Column_name)).sort(),[...req.keys].sort());
       const write: Parameters<typeof verifiedBatches>[2] = async (sql,args) => {
-        if (merge?.req.preview) throw Error('预览不能写入。');
+        if (preview) throw Error('预览不能写入。');
         const [res] = await db.execute<ResultSetHeader>({sql,timeout:30000},args);
         if (res.warningStatus || !(res.serverStatus & 1)) throw Error('服务端返回警告或事务已结束。');
         return res.affectedRows;
@@ -410,12 +432,16 @@ export class MysqlAdapter implements SqlAdapter {
         const [rows] = await db.execute<RowDataPacket[][]>({sql,rowsAsArray:true,timeout:30000},args);
         return rows;
       };
-      if (merge) await mergeBatches('mysql', merge.req, produce, merge.observe, signal, { write, select });
-      else await produce(verifiedBatches('mysql', req, write, select, signal));
+      if (job.kind === 'replace') {
+        const identity = await mysqlReplacementIdentity(db, job.req);
+        await replaceRows('mysql', job.req, identity, job.review, job.verified, signal, { write, select });
+      } else if (job.kind === 'merge') {
+        await mergeBatches('mysql', job.req, job.produce, job.observe, signal, { write, select });
+      } else await job.produce(verifiedBatches('mysql', req, write, select, signal));
       signal.throwIfAborted();
       if (lost) throw Error('目标会话意外断开。');
       signal.removeEventListener('abort',cancel);
-      if (merge?.req.preview) { await db.rollback(); return; }
+      if (preview) { await db.rollback(); return; }
       try { await db.query({sql:'COMMIT',timeout:15000}); }
       catch { throw Error('提交结果未知，请先核对目标表。'); }
     } catch (error) {
@@ -427,11 +453,13 @@ export class MysqlAdapter implements SqlAdapter {
     }
   }
 
-  private async verifyNoTriggers(db: mysql.Connection, req: SqlAppendRequest) {
-    const unavailable = '无法核对目标表触发器。需确认 TRIGGER 权限，MySQL 还需能核实 partial_revokes 为关闭状态。';
+  private async verifyNoTriggers(db: mysql.Connection, req: SqlAppendRequest, replacing: boolean) {
+    const unavailable = replacing
+      ? '无法核对目标表触发器和跨库外键。需确认 TRIGGER 和全局 SELECT 权限，并关闭 partial_revokes。'
+      : '无法核对目标表触发器。需确认 TRIGGER 权限，MySQL 还需能核实 partial_revokes 为关闭状态。';
     let triggers: RowDataPacket[];
     try {
-      if (this.config.type === 'mysql' && !await this.canInspectTriggers(db, req)) throw Error(unavailable);
+      if (this.config.type === 'mysql' && !await this.canInspectTriggers(db, req, replacing)) throw Error(unavailable);
       [triggers] = await db.execute<RowDataPacket[]>(
         'SELECT 1 FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=? LIMIT 1',
         [req.database, req.table]);
@@ -442,8 +470,11 @@ export class MysqlAdapter implements SqlAdapter {
     if (triggers.length) throw Error('不支持带触发器的目标表。');
   }
 
-  private async canInspectTriggers(db: mysql.Connection, req: SqlAppendRequest) {
+  private async canInspectTriggers(db: mysql.Connection, req: SqlAppendRequest, replacing: boolean) {
     // An empty TRIGGERS result is not proof if the account cannot see this table's triggers.
+    // DELETE also needs a full view of potential child tables outside this database.
+    const visibility = replacing ? ', EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES g ' +
+      "JOIN principals u ON BINARY g.GRANTEE=BINARY u.grantee WHERE g.PRIVILEGE_TYPE='SELECT') AS global_select" : '';
     const [rights] = await db.execute<RowDataPacket[]>(
       "WITH principals(grantee) AS (SELECT CONCAT(QUOTE(LEFT(CURRENT_USER(),CHAR_LENGTH(CURRENT_USER())-" +
       "CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))-1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1))) " +
@@ -451,10 +482,11 @@ export class MysqlAdapter implements SqlAdapter {
       "rights_list AS (SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' " +
       "UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? " +
       "UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=? AND TABLE_NAME=?) " +
-      'SELECT @@GLOBAL.partial_revokes AS partial FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
+      'SELECT @@GLOBAL.partial_revokes AS partial' + visibility +
+      ' FROM rights_list r JOIN principals p ON BINARY r.GRANTEE=BINARY p.grantee LIMIT 1',
       [req.database, req.database, req.table]);
     // A positive global grant alone does not prove visibility under partial revokes.
-    return rights.length===1 && String(rights[0].partial)==='0';
+    return rights.length===1 && String(rights[0].partial)==='0' && (!replacing || String(rights[0].global_select)==='1');
   }
 
   private async verifyMergeTarget(db: mysql.Connection, req: SqlAppendRequest) {

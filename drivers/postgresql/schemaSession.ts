@@ -70,7 +70,7 @@ export async function runDesignerDDL(db: Client, req: DDLChangeRequest, statemen
 async function relation(db: Client, req: SchemaRequest) {
   const { rows } = await db.query(`
     SELECT inet_server_addr()::text AS server, inet_server_port() AS port,
-           d.oid AS dbid, n.oid AS namespace, t.oid, t.relowner, t.reltype, t.relam, t.relnatts,
+           d.oid AS dbid, n.oid AS namespace, t.oid, t.relfilenode, t.relowner, t.reltype, t.relam, t.relnatts,
            t.reloptions, t.relacl, t.reltablespace, t.relreplident, obj_description(t.oid, 'pg_class') AS comment
     FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
     JOIN pg_database d ON d.datname=current_database()
@@ -86,7 +86,9 @@ async function relation(db: Client, req: SchemaRequest) {
   return rows[0];
 }
 
-async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: 'all' | 'reference'): Promise<SchemaInspection> {
+type InspectionScope = 'all' | 'reference' | 'replace';
+
+async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: InspectionScope): Promise<SchemaInspection> {
   const rel = await relation(db, req);
   if (rel.oid !== oid) throw Error('目标表身份已改变。');
   // Use catalog types and attnums instead of parsing SQL or guessing a primary key by its name.
@@ -144,6 +146,12 @@ async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: 
     LEFT JOIN pg_namespace ns ON ns.oid=t.relnamespace
     LEFT JOIN pg_attribute dst ON dst.attrelid=t.oid AND dst.attnum=con.confkey[k.pos]
     WHERE con.conrelid=$1 OR con.confrelid=$1 ORDER BY con.oid, k.pos`, [oid]);
+  // The public structure lists outgoing keys only. DELETE can affect children in
+  // another schema, including children with internal CASCADE triggers.
+  if (scope === 'replace' && (constraints.some(c => c.contype === 'f') ||
+      attrs.some(a => a.attgenerated !== '' || a.attidentity !== '' || /\bnextval\s*\(/i.test(a.def ?? '')))) {
+    throw Error('整表覆盖不支持入站或出站外键、生成列、标识列或序列默认值。');
+  }
   const { database, schema, table } = req;
   // Catalog OIDs are only unique inside a cluster. Include the backend's address
   // (not a client's temporary SSH forward) in the digest and never return it raw.
@@ -178,7 +186,7 @@ async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: 
 }
 
 export async function lockedSchemaWork(db: Client, req: SchemaRequest, work: Parameters<SqlSchemaSession>[1],
-  signal: AbortSignal, scope: 'all' | 'reference' = 'all'): Promise<void> {
+  signal: AbortSignal, scope: InspectionScope = 'all'): Promise<void> {
   if (!req.write) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
   await db.query('SET LOCAL search_path = pg_catalog');
   await db.query("SET LOCAL lock_timeout = '5s'");
