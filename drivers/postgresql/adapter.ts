@@ -27,6 +27,7 @@ import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
+import { batchRequest, writeBatch, type SqlVerifiedBatch } from '../verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { lockedSchemaWork, runDesignerDDL, designerStatements } from './schemaSession';
@@ -78,7 +79,7 @@ export class PostgresAdapter implements SqlAdapter {
         'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows,
-        'sql.verified-replace': this.replaceTable }),
+        'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -197,6 +198,47 @@ export class PostgresAdapter implements SqlAdapter {
       }, signal, 'replace'));
   };
 
+  private async verifyMergeTable(db:Client, target:string, keys:string[]) {
+    const unsafe = await db.query(
+      "SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=$1::regclass AND (NOT tgisinternal OR tgenabled NOT IN ('O','A')) " +
+      'UNION ALL SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class=$1::regclass ' +
+      'UNION ALL SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=$1::regclass OR inhrelid=$1::regclass ' +
+      "UNION ALL SELECT 1 FROM pg_catalog.pg_constraint WHERE confrelid=$1::regclass AND confupdtype IN ('c','n','d') " +
+      "UNION ALL SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=$1::regclass AND attgenerated<>'' LIMIT 1", [target]);
+    if (unsafe.rows.length) throw Error('不支持带触发器、重写规则、继承、级联更新或生成列的目标表。');
+    const pk = await db.query(verifiedPrimaryKeySql, [target]);
+    verifyFields(pk.rows.map(row => String(row.attname)).sort(), [...keys].sort());
+  }
+
+  private batchRows: SqlVerifiedBatch = async (input, work, verified, parent) => {
+    if (this.readOnly || this.config.type!=='postgresql') throw Error('当前连接不能提交整批传输。');
+    const tables = batchRequest(input,'postgresql');
+    const {database,schema='public'} = tables[0];
+    if (/^(pg_|information_schema$)/i.test(schema)) throw Error('不能写入系统目录。');
+    await this.transactionSession(database,parent,false,async(db,signal)=>{
+      await db.query('SET LOCAL search_path = pg_catalog');
+      await db.query("SET LOCAL lock_timeout = '10s'");
+      const role = await db.query("SELECT current_setting('session_replication_role') AS role");
+      if (role.rows[0]?.role!=='origin') throw Error('无法确认 PostgreSQL 外键检查已启用。');
+      const ordered = tables.map(t=>({target:qualifyTable(t.table,'postgresql',database,schema),keys:t.keys}))
+        .sort((a,b)=>a.target<b.target?-1:a.target>b.target?1:0);
+      for (const {target} of ordered) {
+        signal.throwIfAborted();
+        await db.query('LOCK TABLE ONLY '+target+' IN SHARE ROW EXCLUSIVE MODE');
+      }
+      for (const {target,keys} of ordered) await this.verifyMergeTable(db,target,keys);
+      await db.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await writeBatch('postgresql',tables,work,signal,()=>({
+        async select(text,values) {
+          return (await db.query({text,values,rowMode:'array',types:transferTypes})).rows;
+        },
+        async write(text,values) { return (await db.query({text,values})).rowCount ?? -1; },
+      }));
+      signal.throwIfAborted();
+      verified();
+    });
+  };
+
   private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
     if (this.readOnly || this.config.type !== 'postgresql') throw Error('当前连接不能合并。');
     const req = mergeRequest(input, 'postgresql');
@@ -204,15 +246,7 @@ export class PostgresAdapter implements SqlAdapter {
       const target = qualifyTable(req.table, 'postgresql', req.database, req.schema);
       if (req.preview) await db.query('SELECT 1 FROM ' + target + ' LIMIT 0');
       else await db.query('LOCK TABLE ' + target + ' IN ROW EXCLUSIVE MODE');
-      const unsafe = await db.query(
-        'SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid=$1::regclass AND NOT tgisinternal ' +
-        'UNION ALL SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class=$1::regclass ' +
-        'UNION ALL SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent=$1::regclass OR inhrelid=$1::regclass ' +
-        "UNION ALL SELECT 1 FROM pg_catalog.pg_constraint WHERE confrelid=$1::regclass AND confupdtype IN ('c','n','d') " +
-        "UNION ALL SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=$1::regclass AND attgenerated<>'' LIMIT 1", [target]);
-      if (unsafe.rows.length) throw Error('不支持带触发器、重写规则、继承、级联更新或生成列的目标表。');
-      const pk = await db.query(verifiedPrimaryKeySql, [target]);
-      verifyFields(pk.rows.map(row => String(row.attname)).sort(), [...req.keys].sort());
+      await this.verifyMergeTable(db,target,req.keys);
       await mergeBatches('postgresql', req, produce, observe, signal, {
         async select(text, values) {
           return (await db.query({ text, values, rowMode:'array', types:transferTypes })).rows;

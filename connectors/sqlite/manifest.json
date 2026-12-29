@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.sqlite",
-  "version": "2.0.17",
+  "version": "2.0.18",
   "name": "SQLite",
   "description": "打开本机 SQLite 数据库文件。",
   "author": "ConnBase",
@@ -18,7 +18,7 @@
         "kind": "sql",
         "transport": "file",
         "accentColor": "#34D399",
-        "capabilities": ["sql.safe-mutations", "sql.bound-query", "sql.stream-rows", "sql.committed-stream", "sql.verified-append", "sql.verified-merge", "sql.verified-replace", "sql.schema-session", "sql.schema-create", "sql.catalog-search"]
+        "capabilities": ["sql.safe-mutations", "sql.bound-query", "sql.stream-rows", "sql.committed-stream", "sql.verified-append", "sql.verified-merge", "sql.verified-replace", "sql.verified-batch", "sql.schema-session", "sql.schema-create", "sql.catalog-search"]
       }
     },
     "ui": false,

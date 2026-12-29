@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
 import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
+import { batchRequest, writeBatch, type BatchTable, type SqlVerifiedBatch } from '../../drivers/verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../../drivers/verifiedReplace';
 import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
 import { checkReplacementValues, replacementIdentity } from './replaceTable';
@@ -126,7 +127,7 @@ export class SqliteAdapter implements SqlAdapter {
         'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}),
-      ...(!this.readOnly && config.type === 'sqlite' && {'sql.verified-replace': this.replaceTable}) };
+      ...(!this.readOnly && config.type === 'sqlite' && {'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows}) };
   }
 
   async connect(): Promise<void> {
@@ -379,6 +380,60 @@ export class SqliteAdapter implements SqlAdapter {
     } finally { if (this.db !== db) db.close(); }
   });
 
+  private verifyMergeTable(db: SqlJsDatabase, req: BatchTable) {
+    const exists = (sql: string) => {
+      const stmt = db.prepare(sql, [req.table]);
+      try { return stmt.step(); } finally { stmt.free(); }
+    };
+    if (!exists("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? AND sql LIKE 'CREATE TABLE%'") ||
+        exists("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE")) {
+      throw Error('仅支持没有触发器的 SQLite 基表。');
+    }
+    if ((req.mode === 'upsert' || req.mode === 'update') && exists(
+      'SELECT 1 FROM main.sqlite_master t JOIN pragma_foreign_key_list(t.name) f ' +
+      "WHERE t.type='table' AND f.[table]=? COLLATE NOCASE AND f.on_update IN ('CASCADE','SET NULL','SET DEFAULT')")) {
+      throw Error('目标表存在级联更新，无法独立合并。');
+    }
+    const columns = db.exec('PRAGMA main.table_xinfo(' + quoteIdent(req.table, 'sqlite') + ')')[0]?.values ?? [];
+    verifyFields(columns.filter(r => Number(r[5]) > 0).map(r => String(r[1])).sort(), [...req.keys].sort());
+    if (columns.some(r => r[6] !== 0) || req.fields.some(k => !columns.some(r => r[1] === k))) {
+      throw Error('目标字段已变化或存在生成列。');
+    }
+  }
+
+  private batchRows: SqlVerifiedBatch = async (input, work, verified, parent) => {
+    if (this.readOnly || this.config.type!=='sqlite') throw Error('当前连接无法提交整批传输。');
+    const tables = batchRequest(input, 'sqlite');
+    await this.structureWork(tables[0].database, parent, async (current, write, signal) => {
+      requireUtf8(current());
+      for (const table of tables) this.verifyMergeTable(current(),table);
+      const bind = (args: unknown[]) => args.map(v => typeof v==='boolean' ? Number(v) : v);
+      const decode = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
+      await writeBatch('sqlite',tables,work,signal,table=>({
+        async select(sql,args) {
+          const stmt = current().prepare(sql,bind(args));
+          try {
+            const rows: unknown[][] = [];
+            while (stmt.step()) {
+              const row = stmt.get();
+              rows.push(table.mode==='append' ? row : row.map(v=>typeof v==='string'
+                ? decode.decode(Buffer.from(v,'hex')) : v));
+            }
+            return rows;
+          } finally { stmt.free(); }
+        },
+        async write(sql,args) { return write(sql,bind(args)); },
+      }));
+      // Deferred constraints must also succeed before the host sees verification.
+      const check = current().prepare('PRAGMA main.foreign_key_check');
+      try { if (check.step()) throw Error('批次外键检查未通过。'); }
+      finally { check.free(); }
+      this.verifyFileStamp();
+      signal.throwIfAborted();
+      verified();
+    });
+  };
+
   private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {
     const req = mergeRequest(input, 'sqlite');
     return this.exclusive(parent, async (original, signal) => {
@@ -392,24 +447,7 @@ export class SqliteAdapter implements SqlAdapter {
       const db = req.preview ? original : await writableCopy(original);
       try {
         if (!req.preview) db.run('BEGIN IMMEDIATE');
-        const exists = (sql: string) => {
-          const stmt = db.prepare(sql, [req.table]);
-          try { return stmt.step(); } finally { stmt.free(); }
-        };
-        if (!exists("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=? AND sql LIKE 'CREATE TABLE%'") ||
-            exists("SELECT 1 FROM main.sqlite_master WHERE type='trigger' AND tbl_name=? COLLATE NOCASE")) {
-          throw Error('仅支持没有触发器的 SQLite 基表。');
-        }
-        if (req.mode !== 'skip' && exists(
-          'SELECT 1 FROM main.sqlite_master t JOIN pragma_foreign_key_list(t.name) f ' +
-          "WHERE t.type='table' AND f.[table]=? COLLATE NOCASE AND f.on_update IN ('CASCADE','SET NULL','SET DEFAULT')")) {
-          throw Error('目标表存在级联更新，无法独立合并。');
-        }
-        const columns = db.exec('PRAGMA main.table_xinfo(' + quoteIdent(req.table, 'sqlite') + ')')[0]?.values ?? [];
-        verifyFields(columns.filter(r => Number(r[5]) > 0).map(r => String(r[1])).sort(), [...req.keys].sort());
-        if (columns.some(r => r[6] !== 0) || req.fields.some(k => !columns.some(r => r[1] === k))) {
-          throw Error('目标字段已变化或存在生成列。');
-        }
+        this.verifyMergeTable(db, req);
         const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
         const written = await mergeBatches('sqlite', req, produce, observe, signal, {
           async select(sql, args) {
