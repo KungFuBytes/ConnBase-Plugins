@@ -76,7 +76,7 @@ describe.each(['mysql','postgresql'] as const)('%s multi-table transaction',type
     const verified=vi.fn(()=>{sqls.push('verified');});
     const signal=new AbortController().signal;
     const inspect=()=>batch(tables,{action:'inspect'},signal);
-    const apply=(digest:string)=>batch(tables,{action:'apply',work,verified,digest},signal);
+    const apply=(digest:string)=>batch(tables,{action:'apply',work,verified,digest,sourceRows:[1,1]},signal);
     return {work,verified,sqls,inspect,apply,execute:async()=>{
       const digest=await inspect();
       sqls.length=0;

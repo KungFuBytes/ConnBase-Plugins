@@ -236,9 +236,9 @@ export class PostgresAdapter implements SqlAdapter {
 
   private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='postgresql') throw Error('当前连接不能提交整批传输。');
-    const operation=batchOperation(action);
-    const inspect=operation.action==='inspect';
     const tables = batchRequest(input,'postgresql');
+    const operation=batchOperation(action,tables.length);
+    const inspect=operation.action==='inspect';
     const {database,schema='public'} = tables[0];
     if (/^(pg_|information_schema$)/i.test(schema)) throw Error('不能写入系统目录。');
     let digest:string|undefined;
@@ -262,7 +262,7 @@ export class PostgresAdapter implements SqlAdapter {
       digest=batchDigest(tables,revisions,operation);
       if (operation.action==='inspect') return;
       await db.query('SET CONSTRAINTS ALL IMMEDIATE');
-      await writeBatch('postgresql',tables,operation.work,signal,()=>({
+      await writeBatch('postgresql',tables,operation,signal,()=>({
         async select(text,values) {
           return (await db.query({text,values,rowMode:'array',types:transferTypes})).rows;
         },

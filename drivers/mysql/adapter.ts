@@ -401,8 +401,8 @@ export class MysqlAdapter implements SqlAdapter {
 
   private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='mysql' || !this.controlOptions) throw Error('当前连接无法提交整批传输。');
-    const operation=batchOperation(action);
     const tables=batchRequest(input,'mysql');
+    const operation=batchOperation(action,tables.length);
     if (SYSTEM_MYSQL_DBS.has(tables[0].database.toLowerCase())) throw Error('不能写入系统目录。');
     let result:string|undefined;
     await this.transferTarget({kind:'batch',tables,operation,done:digest=>{result=digest;}},parent);
@@ -475,7 +475,7 @@ export class MysqlAdapter implements SqlAdapter {
         for (const table of ordered) revisions.push(await mysqlBatchIdentity(db,table));
         const digest=batchDigest(job.tables,revisions,job.operation);
         if (job.operation.action==='apply') {
-          await writeBatch('mysql',job.tables,job.operation.work,signal,()=>({write,select}));
+          await writeBatch('mysql',job.tables,job.operation,signal,()=>({write,select}));
           if (lost) throw Error('目标会话意外断开。');
           signal.throwIfAborted();
           job.operation.verified();

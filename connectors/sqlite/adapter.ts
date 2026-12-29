@@ -429,8 +429,8 @@ export class SqliteAdapter implements SqlAdapter {
 
   private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='sqlite') throw Error('当前连接无法提交整批传输。');
-    const operation=batchOperation(action);
     const tables = batchRequest(input, 'sqlite');
+    const operation=batchOperation(action,tables.length);
     return this.exclusive(parent, async (original,signal)=>{
       this.checkStructureSession(original,tables[0].database);
       requireUtf8(original);
@@ -456,7 +456,7 @@ export class SqliteAdapter implements SqlAdapter {
         let modified=false;
         const bind = (args: unknown[]) => args.map(v => typeof v==='boolean' ? Number(v) : v);
         const decode = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
-        await writeBatch('sqlite',tables,operation.work,signal,table=>({
+        await writeBatch('sqlite',tables,operation,signal,table=>({
           async select(sql,args) {
             const stmt = db.prepare(sql,bind(args));
             try {

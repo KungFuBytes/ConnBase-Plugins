@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.postgresql",
-  "version": "2.0.20",
+  "version": "2.0.21",
   "name": "Postgres",
   "description": "连接 PostgreSQL 数据库。",
   "author": "ConnBase",

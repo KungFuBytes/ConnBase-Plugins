@@ -8,7 +8,7 @@ type Engine = 'mysql' | 'postgresql' | 'sqlite';
 type Observe = (entries:SqlMergeObservation[]) => Promise<void>;
 export type BatchPush = (index:number, rows:SqlBatch, observe:Observe) => Promise<void>;
 type Work = (push:BatchPush)=>Promise<void>;
-export type BatchOperation = {action:'inspect'} | {action:'apply';digest:string;work:Work;verified:()=>void};
+export type BatchOperation = {action:'inspect'} | {action:'apply';digest:string;sourceRows:number[];work:Work;verified:()=>void};
 export type SqlVerifiedBatch = (
   tables:BatchTable[], operation:BatchOperation, signal:AbortSignal
 )=>Promise<string>;
@@ -17,14 +17,22 @@ type Access = Parameters<typeof mergeBatches>[5];
 const invalid = '同一事务需要同库同 Schema 的 2 至 8 张不同目标表和完整主键。';
 const stopped = '同一事务的批次未全部成功完成，请按顺序逐批写入。';
 
-export function batchOperation(input:BatchOperation):BatchOperation {
+export function batchOperation(input:BatchOperation, size:number):BatchOperation {
   if (input && typeof input==='object') {
     const names = Object.keys(input);
     if (input.action==='inspect' && names.length===1 && names[0]==='action') return {action:'inspect'};
-    if (input.action==='apply' && names.length===4 && names.every(k=>['action','digest','work','verified'].includes(k)) &&
+    if (input.action==='apply' && names.length===5 && names.every(k=>['action','digest','sourceRows','work','verified'].includes(k)) &&
+        Array.isArray(input.sourceRows) && input.sourceRows.length===size && Object.keys(input.sourceRows).length===size &&
         typeof input.digest==='string' && /^[a-f0-9]{64}$/.test(input.digest) &&
         typeof input.work==='function' && typeof input.verified==='function') {
-      return {action:'apply',digest:input.digest,work:input.work,verified:input.verified};
+      // Snapshot approved counts before opening the transaction. A zero-row
+      // table is still locked and verified, but must never receive a push.
+      const sourceRows=Array.from({length:size},(_,i)=>Object.hasOwn(input.sourceRows,i)?input.sourceRows[i]:NaN);
+      if (sourceRows.every(n=>Number.isSafeInteger(n)&&n>=0)) {
+        const total=sourceRows.reduce((n,count)=>n+count,0);
+        if (total>0 && total<=100000)
+          return {action:'apply',digest:input.digest,sourceRows,work:input.work,verified:input.verified};
+      }
     }
   }
   throw Error('整批事务需要有效的预检或写入请求。');
@@ -59,7 +67,7 @@ export function batchRequest(input:BatchTable[], engine:Engine):BatchTable[] {
 
 // The adapter pins all target tables and owns the one transaction. Work may
 // alternate tables, never overlap writes or recover from a rejected push.
-export async function writeBatch(engine:Engine, tables:BatchTable[], work:Work,
+export async function writeBatch(engine:Engine, tables:BatchTable[], {sourceRows,work}:Extract<BatchOperation,{action:'apply'}>,
   signal:AbortSignal, access:(table:BatchTable)=>Access) {
   let busy = false, closed = false, failed = false;
   const seen = tables.map(()=>new Set<string>());
@@ -72,7 +80,7 @@ export async function writeBatch(engine:Engine, tables:BatchTable[], work:Work,
     await work(async (index, rows, observe) => {
       check();
       if (busy || !Number.isInteger(index) || index<0 || index>=tables.length || !Array.isArray(rows) ||
-          !rows.length || rows.length>128 || typeof observe!=='function') {
+          !rows.length || rows.length>128 || seen[index].size+rows.length>sourceRows[index] || typeof observe!=='function') {
         failed = true;
         throw Error(stopped);
       }
@@ -84,7 +92,7 @@ export async function writeBatch(engine:Engine, tables:BatchTable[], work:Work,
               keys.some(k=>row[k]==null)) throw Error('批次字段或主键不完整。');
           const key = createHash('sha256').update(JSON.stringify(keys.map(k=>String(row[k])))).digest('base64');
           if (seen[index].has(key)) throw Error('批次源主键重复。');
-          if (seen[index].size>=100000) throw Error('单表批次不能超过 10 万行。');
+          if (seen[index].size>=sourceRows[index]) throw Error(stopped);
           seen[index].add(key);
           return Object.fromEntries(fields.map(k=>[k,row[k]]));
         });
@@ -101,6 +109,6 @@ export async function writeBatch(engine:Engine, tables:BatchTable[], work:Work,
       finally { busy=false; }
     });
     check();
-    if (busy || seen.some(keys=>!keys.size)) throw Error(stopped);
+    if (busy || seen.some((keys,index)=>keys.size!==sourceRows[index])) throw Error(stopped);
   } finally { closed=true; }
 }
