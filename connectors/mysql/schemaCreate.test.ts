@@ -34,7 +34,7 @@ function fixture(readOnly=false){
   Object.assign(adapter,{pool:{},controlOptions:{}});
   const options={available:true,occupied:false,warning:false,server:'a',lost:false,partial:0,visible:1,generated:0,
     canCreate:true,references:true,foreignChecks:1,collision:'',incoming:false,parentHasRows:false,afterWrite:()=>{},
-    mode:'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',innodbStrict:1,requirePk:0};
+    mode:'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION',innodbStrict:1,requirePk:0,explicit:1};
   const catalog=ordinaryCatalog(),parent=ordinaryCatalog();
   parent.ddl=parent.ddl.replace('`items`','`parents`').replace('KEY `Z_slot`','UNIQUE KEY `Z_slot`');
   for(const k of parent.keys)if(k.INDEX_NAME==='Z_slot')k.NON_UNIQUE=0;
@@ -53,6 +53,7 @@ function fixture(readOnly=false){
       partial:options.partial,visible_pk:options.visible,automatic_pk:options.generated,
       sql_modes:sql.includes('@@SESSION.sql_mode')?options.mode:undefined,
       foreign_checks:sql.includes('@@SESSION.foreign_key_checks')?options.foreignChecks:undefined,
+      explicit_timestamps:sql.includes('@@SESSION.explicit_defaults_for_timestamp')?options.explicit:undefined,
       innodb_strict:sql.includes('@@SESSION.innodb_strict_mode')?options.innodbStrict:undefined,
       require_pk:sql.includes('@@SESSION.sql_require_primary_key')?options.requirePk:undefined}]];
     if(sql==='START TRANSACTION READ ONLY'||sql.startsWith('SELECT 1 FROM `shop`.`items` LIMIT ')||
@@ -515,6 +516,37 @@ it('preserves a unique and a non-unique key on identical columns',async()=>{
   catalog.ddl=catalog.ddl.replace('  KEY `a_catalog`','  UNIQUE KEY `uq_catalog` (`catalog`),\n  KEY `a_catalog`');
   const indexes=[{name:'uq_catalog',columns:['catalog'],unique:true},...indexed.indexes];
   expect(await call(source,signal)).toMatchObject({definition:{indexes}});
+});
+
+it('matches timestamp precision, explicit mode, default and automatic update against both MySQL catalogs',async()=>{
+  const {call,catalog,options,writes}=fixture();
+  const slot=catalog.columns[1],clock='CURRENT_TIMESTAMP(3)';
+  const attrs='DEFAULT_GENERATED on update '+clock;
+  Object.assign(slot,{COLUMN_TYPE:'timestamp(3)',COLUMN_DEFAULT:clock,EXTRA:attrs,IS_NULLABLE:'YES'});
+  catalog.ddl=catalog.ddl.replace('`slot` int NOT NULL','`slot` timestamp(3) NULL DEFAULT '+clock+' ON UPDATE '+clock);
+  const good=await call(source,signal);
+  if(good.kind!=='source')throw Error('No source');
+  expect(good.definition.columns[1]).toEqual({name:'slot',type:'timestamp(3)',nullable:true,
+    defaultValue:{kind:'clock',value:'CURRENT_TIMESTAMP',precision:3},updateClock:true});
+  const preview={...probe,definition:good.definition};
+  expect(await call(preview,signal)).toMatchObject({kind:'missing',sql:expect.stringContaining('DEFAULT '+clock+' ON UPDATE '+clock)});
+  options.explicit=0;
+  await expect(call(source,signal)).rejects.toThrow();
+  await expect(call(preview,signal)).rejects.toThrow();
+  options.explicit=1;
+  for(const extra of ['DEFAULT_GENERATED','on update '+clock,attrs+' INVISIBLE',attrs.replace('(3)','(2)')]){
+    slot.EXTRA=extra;
+    await expect(call(source,signal)).rejects.toThrow();
+  }
+  slot.EXTRA=attrs;
+  for(const raw of ['CURRENT_TIMESTAMP','CURRENT_TIMESTAMP(2)','(now() + interval 1 day)',null]){
+    slot.COLUMN_DEFAULT=raw;
+    await expect(call(source,signal)).rejects.toThrow();
+  }
+  slot.COLUMN_DEFAULT=clock;
+  catalog.ddl=catalog.ddl.replace(' ON UPDATE '+clock,'');
+  await expect(call(source,signal)).rejects.toThrow();
+  expect(writes()).toEqual([]);
 });
 
 it('requires a constant in both the catalog and SHOW CREATE, including the exact value',async()=>{

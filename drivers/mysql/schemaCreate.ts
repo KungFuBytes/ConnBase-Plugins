@@ -3,7 +3,7 @@ import {innodbName} from './innodbName';
 import mysql,{type Connection,type ConnectionOptions,type ResultSetHeader,type RowDataPacket} from 'mysql2/promise';
 import {qualifyTable,quoteIdent} from '../../sdk/driver';
 import {schemaDigest} from '../schemaSession';
-import {createStatements,type CreateDefault,type CreateDefinition,type CreateForeignKey,type CreateParent,type CreateRequest,type CreateResult} from '../schemaCreate';
+import {createStatements,mysqlClock,type CreateDefault,type CreateDefinition,type CreateForeignKey,type CreateParent,type CreateRequest,type CreateResult} from '../schemaCreate';
 import type {CycleMember,CycleRequest,CycleResult} from '../schemaCycle';
 
 const unavailable='无法核实 MySQL 对象、权限或完整建表定义。';
@@ -19,6 +19,7 @@ async function namespace(db:Connection,req:CreateRequest,cycle=false) {
     '@@GLOBAL.partial_revokes AS partial,@@SESSION.sql_generate_invisible_primary_key AS automatic_pk,'+
     '@@SESSION.sql_mode AS sql_modes,@@SESSION.innodb_strict_mode AS innodb_strict,'+
     '@@SESSION.sql_require_primary_key AS require_pk,@@SESSION.foreign_key_checks AS foreign_checks,'+
+    '@@SESSION.explicit_defaults_for_timestamp AS explicit_timestamps,'+
     '@@SESSION.show_gipk_in_create_table_and_information_schema AS visible_pk '+
     'FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?',[database]);
   const info=scope[0];
@@ -29,6 +30,7 @@ async function namespace(db:Connection,req:CreateRequest,cycle=false) {
   if (req.action!=='source') requireValid(String(info.foreign_checks)==='1');
   const writing=req.action==='probe'||req.action==='create';
   if (writing) {
+    if(req.definition.columns.some(c=>/^timestamp/i.test(c.type))) requireValid(String(info.explicit_timestamps)==='1');
     // A warning about a shortened index can arrive after the implicit commit.
     // Recheck the actual CREATE session even when the preview was strict.
     const modes=typeof info.sql_modes==='string'?info.sql_modes.split(','):[];
@@ -90,7 +92,12 @@ async function missing(db:Connection,req:Extract<CreateRequest,{action:'probe'|'
   return {kind:'missing' as const,identity:schemaDigest('missing','mysql',ns,database,table,sql,indexSql),sql,indexSql};
 }
 
-function catalogDefault(type:string,value:unknown):CreateDefault|null {
+function catalogDefault(type:string,value:unknown,generated:boolean):CreateDefault|null {
+  if(generated) {
+    const {sql,precision}=mysqlClock(type);
+    requireValid(value===sql);
+    return {kind:'clock',value:'CURRENT_TIMESTAMP',precision};
+  }
   if (value===null) return null;
   // Never coerce a BIGINT or DECIMAL through a JavaScript number. The shared
   // statement generator then verifies the literal against the exact column type.
@@ -162,12 +169,18 @@ async function inspectLocked(db:Connection,req:CreateRequest,empty:boolean) {
   const raw=await read(db,'SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,EXTRA,COLUMN_COMMENT,'+
     'CHARACTER_SET_NAME,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS '+
     'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION',args);
-  const columns=raw.map(c=>{
-    requireValid(c.EXTRA==='' && !c.COLUMN_COMMENT && !c.GENERATION_EXPRESSION &&
+  const columns:CreateDefinition['columns']=raw.map(c=>{
+    requireValid(typeof c.EXTRA==='string' && !c.COLUMN_COMMENT && !c.GENERATION_EXPRESSION &&
       (c.IS_NULLABLE==='YES'||c.IS_NULLABLE==='NO') &&
       (c.CHARACTER_SET_NAME===null || (c.CHARACTER_SET_NAME===mysql.charset && c.COLLATION_NAME===mysql.collation)));
     const type=String(c.COLUMN_TYPE);
-    return {name:String(c.COLUMN_NAME),type,nullable:c.IS_NULLABLE==='YES',defaultValue:catalogDefault(type,c.COLUMN_DEFAULT)};
+    if(/^timestamp/i.test(type))requireValid(String(info.explicit_timestamps)==='1');
+    const generated=c.EXTRA.startsWith('DEFAULT_GENERATED');
+    const update=c.EXTRA.includes('on update ');
+    const extra=[...(generated?['DEFAULT_GENERATED']:[]),...(update?['on update '+mysqlClock(type).sql]:[])].join(' ');
+    requireValid(c.EXTRA===extra);
+    return {name:String(c.COLUMN_NAME),type,nullable:c.IS_NULLABLE==='YES',
+      defaultValue:catalogDefault(type,c.COLUMN_DEFAULT,generated),...(update?{updateClock:true as const}:{})};
   });
   const keys=await read(db,'SELECT INDEX_NAME,COLUMN_NAME,SEQ_IN_INDEX,NON_UNIQUE,COLLATION,SUB_PART,INDEX_TYPE,'+
     'IS_VISIBLE,EXPRESSION,COMMENT,INDEX_COMMENT FROM information_schema.STATISTICS '+
@@ -214,9 +227,11 @@ async function inspectLocked(db:Connection,req:CreateRequest,empty:boolean) {
     // SHOW CREATE can repeat the verified table collation on character columns.
     const collate=' COLLATE '+mysql.collation;
     const repeated=raw[i].CHARACTER_SET_NAME===mysql.charset && lines[i+1]?.startsWith('  '+head+collate);
-    const suffix=c.defaultValue!==null?" DEFAULT '"+c.defaultValue.value.replaceAll("'","''")+"'":
+    const suffix=c.defaultValue?.kind==='clock'?' DEFAULT '+mysqlClock(c.type).sql:
+      c.defaultValue!==null?" DEFAULT '"+c.defaultValue.value.replaceAll("'","''")+"'":
       c.nullable&&!/^(?:text|blob|json)$/i.test(c.type)?' DEFAULT NULL':'';
-    return head+(repeated?collate:'')+(c.nullable?'':' NOT NULL')+suffix;
+    const nullable=c.nullable?(/^timestamp/i.test(c.type)?' NULL':''):' NOT NULL';
+    return head+(repeated?collate:'')+nullable+suffix+(c.updateClock?' ON UPDATE '+mysqlClock(c.type).sql:'');
   });
   if (primaryKey.length) parts.push('PRIMARY KEY ('+primaryKey.map(q).join(',')+')');
   parts.push(...ordered.map(i=>i.clause));

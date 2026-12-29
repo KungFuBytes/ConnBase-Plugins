@@ -1,14 +1,16 @@
 import {qualifyTable,quoteIdent} from '../sdk/driver';
 import {schemaName,schemaType,schemaRequest} from './schemaSession';
 
-export type CreateDefault = {kind:'number'|'text'|'boolean';value:string};
+export type CreateClock = {kind:'clock';value:'CURRENT_TIMESTAMP'|'CURRENT_DATE'|'CURRENT_TIME'|
+  'LOCALTIMESTAMP'|'LOCALTIME'|'now'|'transaction_timestamp';precision:number|null};
+export type CreateDefault = {kind:'number'|'text'|'boolean';value:string} | CreateClock;
 export type CreateAction = 'NO ACTION'|'RESTRICT'|'CASCADE'|'SET NULL'|'SET DEFAULT';
 export type CreateForeignKey = {
   name:string|null; columns:string[]; table:string; references:string[];
   onDelete:CreateAction; onUpdate:CreateAction;
 };
 export type CreateDefinition = {
-  columns: {name:string;type:string;nullable:boolean;defaultValue:CreateDefault|null}[];
+  columns: {name:string;type:string;nullable:boolean;defaultValue:CreateDefault|null;updateClock?:true}[];
   primaryKey:string[];
   indexes:{name:string;columns:string[];unique:boolean}[];
   uniqueConstraints:{name:string|null;columns:string[]}[];
@@ -44,11 +46,55 @@ function array(list:unknown[],limit:number) {
     Array.from(list).every((_,i)=>Object.hasOwn(list,i)));
 }
 
-// Never splice a driver's default expression into DDL. Only typed constants can
-// cross the boundary. Keep exact decimal strings, including 64-bit integers.
+// Only empty-table creation can reproduce these types. Never widen ALTER with
+// a volatile default on existing rows.
+function temporalType(engine:Engine,type:string) {
+  if(engine==='mysql')return /^(?:datetime|timestamp)(?:\([1-6]\))?$/i.test(type);
+  if(engine==='postgresql')return /^time(?:stamp)?(?:\([0-6]\))? (?:with|without) time zone$/i.test(type);
+  return /^(?:date|time|datetime|timestamp)$/i.test(type);
+}
+
+export function mysqlClock(type:string) {
+  const match=/^(?:datetime|timestamp)(?:\(([1-6])\))?$/i.exec(type);
+  requireValid(match);
+  return {precision:match[1]?Number(match[1]):null,sql:'CURRENT_TIMESTAMP'+(match[1]?'('+match[1]+')':'')};
+}
+
+// No catalog expression crosses this boundary. Accept only enumerated clock
+// functions and exact numeric precision. Emit the dialect's own SQL tokens.
+function clockSql(engine:Engine,type:string,clock:Extract<CreateDefault,{kind:'clock'}>) {
+  shape(clock,['kind','value','precision']);
+  const {value,precision}=clock;
+  requireValid(precision===null || (Number.isInteger(precision) && precision>=0 && precision<=6 && !Object.is(precision,-0)));
+  if(engine==='mysql') {
+    const expected=mysqlClock(type);
+    requireValid(value==='CURRENT_TIMESTAMP' && precision===expected.precision);
+    return expected.sql;
+  }
+  if(engine==='sqlite'){
+    requireValid(precision===null && (type==='text'||temporalType(engine,type)) &&
+      (value==='CURRENT_TIMESTAMP'||value==='CURRENT_TIME'||value==='CURRENT_DATE'));
+    return value;
+  }
+  if(type==='date'){
+    requireValid(value==='CURRENT_DATE' && precision===null);
+    return 'CURRENT_DATE';
+  }
+  requireValid(temporalType(engine,type));
+  if(type.startsWith('timestamp')) {
+    if(value==='now'||value==='transaction_timestamp'){
+      requireValid(precision===null);
+      return value==='now'?'pg_catalog.now()':'pg_catalog.transaction_timestamp()';
+    }
+    requireValid(value==='CURRENT_TIMESTAMP' || value==='LOCALTIMESTAMP');
+  } else requireValid(value==='CURRENT_TIME' || value==='LOCALTIME');
+  return value+(precision===null?'':'('+precision+')');
+}
+
 function defaultClause(engine:Engine,column:CreateDefinition['columns'][number]) {
   const {defaultValue:literal}=column;
   if (literal===null) return '';
+  if (literal?.kind==='clock') return ' DEFAULT '+clockSql(engine,column.type.toLowerCase(),literal);
   shape(literal,['kind','value']);
   const {kind,value}=literal;
   const type=column.type.toLowerCase();
@@ -116,11 +162,15 @@ export function createStatements(engine:Engine,target:Target,definition:CreateDe
   const quote=(name:string)=>quoteIdent(name,engine);
   const names=new Set<string>();
   const terms=columns.map(c=>{
-    shape(c,['name','type','nullable','defaultValue']);
+    const updates=Object.hasOwn(c,'updateClock');
+    shape(c,['name','type','nullable','defaultValue',...(updates?['updateClock']:[])]);
+    if(updates)requireValid(mysql && c.updateClock===true);
     requireValid(schemaName(engine,c.name) && typeof c.type==='string' && typeof c.nullable==='boolean' &&
-      (schemaType(engine,c.type) || (pg && /^(?:numeric|character varying)$/i.test(c.type))));
+      (schemaType(engine,c.type) || temporalType(engine,c.type) || (pg && /^(?:numeric|character varying)$/i.test(c.type))));
     names.add(pg?c.name:c.name.toLowerCase());
-    return quote(c.name)+' '+c.type+(c.nullable?'':' NOT NULL')+defaultClause(engine,c);
+    const nullability=c.nullable ? (mysql && /^timestamp/i.test(c.type)?' NULL':'') : ' NOT NULL';
+    return quote(c.name)+' '+c.type+nullability+defaultClause(engine,c)+
+      (updates?' ON UPDATE '+mysqlClock(c.type).sql:'');
   });
   requireValid(columns.length>0 && names.size===columns.length && new Set(primaryKey).size===primaryKey.length &&
     primaryKey.every(k=>columns.some(c=>c.name===k && (engine==='sqlite'||!c.nullable))));

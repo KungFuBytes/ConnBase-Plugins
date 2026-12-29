@@ -135,8 +135,15 @@ async function references(db: Client, target: string, parts: ForeignKeyMeta[], c
 
 // pg_get_expr omits implicit assignment casts, but decorates negative and wide
 // constants with their scalar type. Never evaluate the expression or reuse it as SQL.
-function constant(type: string, expression: string | null): CreateDefault | null {
+function catalogDefault(type: string, expression: string | null): CreateDefault | null {
   if (expression === null) return null;
+  // pg_get_expr runs with search_path=pg_catalog. The ordinary-table check
+  // rejects user function dependencies, even if a function has a familiar name.
+  const clock=/^(CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME|LOCALTIMESTAMP|LOCALTIME)(?:\(([0-6])\))?$/.exec(expression);
+  if(clock) return {kind:'clock',value:clock[1] as Extract<CreateDefault,{kind:'clock'}>['value'],
+    precision:clock[2]===undefined?null:Number(clock[2])};
+  if(expression==='now()'||expression==='transaction_timestamp()')
+    return {kind:'clock',value:expression==='now()'?'now':'transaction_timestamp',precision:null};
   if (type === 'boolean' && (expression === 'true' || expression === 'false')) {
     return { kind: 'boolean', value: expression };
   }
@@ -178,7 +185,7 @@ async function readTable(db: Client, req: Pick<CreateRequest,'action'|'database'
         c.autoIncrement || c.comment !== undefined)) throw Error();
     const definition: CreateDefinition = {
       columns: columns.map(({name,type,nullable,defaultValue}) => ({
-        name, type, nullable, defaultValue: constant(type, defaultValue),
+        name, type, nullable, defaultValue: catalogDefault(type, defaultValue),
       })), primaryKey,
       foreignKeys: await references(db, target, foreignKeys, rows[0].foreign_count),
       uniqueConstraints: secondary.filter(i => constraints.has(i.name)).map(({ name, columns }) => ({ name, columns }))

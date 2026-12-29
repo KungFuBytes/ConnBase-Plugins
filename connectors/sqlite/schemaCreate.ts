@@ -112,10 +112,19 @@ function plainDdl({ ddl, table, columns }: TableStructure, primaryKey: string[])
         need('KEY');
         verifyPrimary([name]);
       } else if (take('DEFAULT')) {
-        if (defaultValue !== null || raw === null || tokens[pos++] !== raw) throw Error(unsupported);
-        // The shared generator validates both the exact constant and the column's type.
-        if (/^'(?:''|[^'])*'$/.test(raw)) defaultValue = { kind:'text', value:raw.slice(1,-1).replaceAll("''","'") };
-        else defaultValue = { kind:'number', value:raw };
+        if (defaultValue !== null || raw === null) throw Error(unsupported);
+        const wrapped = take('(');
+        const token = tokens[pos++];
+        if (!token || token !== raw) throw Error(unsupported);
+        const clock = token.toUpperCase();
+        if (clock==='CURRENT_DATE'||clock==='CURRENT_TIME'||clock==='CURRENT_TIMESTAMP') {
+          if (wrapped) need(')');
+          defaultValue = {kind:'clock',value:clock,precision:null};
+        } else {
+          if (wrapped) throw Error(unsupported);
+          if (/^'(?:''|[^'])*'$/.test(raw)) defaultValue = { kind:'text', value:raw.slice(1,-1).replaceAll("''","'") };
+          else defaultValue = { kind:'number', value:raw };
+        }
       } else if (at('NOT') || at('NULL')) {
         if (allowsNull !== undefined) throw Error(unsupported);
         allowsNull = !take('NOT');

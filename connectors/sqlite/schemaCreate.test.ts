@@ -548,11 +548,31 @@ describe('SQLite missing table deployment', () => {
     } finally { await src.close(); await dst.close(); }
   });
 
+  it('keeps UTC clock tokens distinct from quoted text and verifies the stored default after creation',async()=>{
+    const src=await fixture(), dst=await fixture();
+    try {
+      src.native().run("CREATE TABLE dates(id INTEGER PRIMARY KEY, d DATE DEFAULT CURRENT_DATE,"+
+        "t TIME DEFAULT current_time, stamp DATETIME DEFAULT (CURRENT_TIMESTAMP),"+
+        "literal TEXT DEFAULT 'CURRENT_TIMESTAMP', recorded TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+      const {definition}=await src.proof('dates');
+      expect(definition.columns.map(c=>c.defaultValue)).toEqual([null,
+        {kind:'clock',value:'CURRENT_DATE',precision:null},{kind:'clock',value:'CURRENT_TIME',precision:null},
+        {kind:'clock',value:'CURRENT_TIMESTAMP',precision:null},{kind:'text',value:'CURRENT_TIMESTAMP'},
+        {kind:'clock',value:'CURRENT_TIMESTAMP',precision:null}]);
+      const plan=await dst.plan('copy',definition);
+      expect(plan.sql).toContain("DEFAULT 'CURRENT_TIMESTAMP'");
+      expect((await dst.create(plan,signal)).kind).toBe('created');
+      dst.native().run('INSERT INTO copy(id) VALUES(1)');
+      expect(dst.native().exec("SELECT d||' '||t=stamp,stamp=recorded,literal,typeof(stamp) FROM copy")[0].values)
+        .toEqual([[1,1,'CURRENT_TIMESTAMP','text']]);
+    } finally {await src.close();await dst.close();}
+  });
+
   it('rejects defaults, constraint names and conflict policies that cannot be reconstructed exactly', async () => {
     const db = await fixture();
     try {
       for (const [i,ddl] of [
-        'n NUMERIC DEFAULT +1', 'n REAL DEFAULT 1e-1', 'n INTEGER DEFAULT 01', 'v TEXT DEFAULT CURRENT_TIMESTAMP',
+        'n NUMERIC DEFAULT +1', 'n REAL DEFAULT 1e-1', 'n INTEGER DEFAULT 01', "v TEXT DEFAULT (datetime('now'))",
         'n INTEGER DEFAULT (1)', 'n INTEGER DEFAULT (1+2)', "n INTEGER DEFAULT '1'", 'v TEXT DEFAULT 2',
         "v TEXT DEFAULT ('plain')", "v TEXT DEFAULT 'first\nsecond'", "b BLOB DEFAULT 'blob'",
         'v TEXT UNIQUE ON CONFLICT IGNORE', 'v TEXT, CONSTRAINT uq UNIQUE(v) ON CONFLICT REPLACE',

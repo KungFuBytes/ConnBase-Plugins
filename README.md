@@ -63,7 +63,7 @@ SQLite 在执行前和分批返回行时响应取消，无法打断正在运行�
 
 ### 按来源创建空表
 
-开发版 MySQL 2.1.18、PostgreSQL 2.0.16 和 SQLite 2.0.16 实现 `sql.schema-create`。按原序保留列、可选主键、常量默认值、普通索引、唯一键和普通外键。创建前核实名称可用，创建后回读完整定义和零行结果。不会复制行数据。遇到计算表达式、触发器、特殊索引或无法核实的属性会停止预览。
+开发版 MySQL 2.1.24、PostgreSQL 2.0.22 和 SQLite 2.0.22 实现 `sql.schema-create`。按原序保留列、可选主键、常量及指定日期时间默认值、普通索引、唯一键和普通外键。创建前核实名称可用，创建后回读完整定义和零行结果。不会复制行数据。遇到其他计算表达式、触发器、特殊索引或无法核实的属性会停止预览。
 
 每张表都要传 `foreignKeys` 数组，最多 32 项。每项只含 `name`、`columns`、`table`、`references`、`onDelete`、`onUpdate`。父表限定在同一库与 Schema，要求引用完整的主键或唯一键。部署时由宿主按表对改写父表名，先创建父表。自引用可在表内声明。创建请求必须携带 `parents` 数组，按首次引用顺序列出每个外部父表的名称、身份和定义，不含自引用。无相应内容均传空数组。
 
@@ -75,7 +75,11 @@ SQLite 在执行前和分批返回行时响应取消，无法打断正在运行�
 
 SQLite 在建表时声明全部外键。PostgreSQL、MySQL 先建完组内空表，再逐表补加组内跨表外键。MySQL 的 [DDL 会隐式提交](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html)，且 [ALTER TABLE 可能释放锁](https://dev.mysql.com/doc/refman/8.4/en/lock-tables.html)。每次补加前重新锁表和核验，出错后保留分步状态，先回读现场再决定修复方式。禁止关闭外键检查、自动删除已建表或盲目重试。
 
-每列必填 `defaultValue`。没有默认值时传 `null`。数字、文本和布尔常量用 `{kind, value}` 表示，十进制值按字符串传递。只接受本引擎与列类型可完整复现的常量。带默认值的 SQL 只在预览中展示，避免将其写入审计日志。
+每列必填 `defaultValue`。没有默认值时传 `null`。数字、文本和布尔常量用 `{kind, value}` 表示，十进制值按字符串传递。当前日期和时间默认值用 `{"kind":"clock","value":"CURRENT_TIMESTAMP","precision":null}` 表示，精度省略时显式传 `null`。只按列类型和固定枚举生成 SQL，禁止照抄目录表达式或在预览中求值。带默认值的 SQL 只在预览中展示，避免将其写入审计日志。
+
+- MySQL 在 `datetime` 和 `timestamp` 列上保留与列精度一致的 `CURRENT_TIMESTAMP`。仅当列有 `ON UPDATE CURRENT_TIMESTAMP` 时加 `updateClock: true`。核对目录和 `SHOW CREATE TABLE`，涉及 `timestamp` 时要求两端都启用 `explicit_defaults_for_timestamp`。
+- PostgreSQL 支持 `CURRENT_DATE`、`CURRENT_TIME`、`LOCALTIME`、`CURRENT_TIMESTAMP`、`LOCALTIMESTAMP` 以及时间戳列的 `now()` 和 `transaction_timestamp()`。保留列和默认值各自的精度及列的时区类型。两项函数由驱动限定在 `pg_catalog`。
+- SQLite 按原始 DDL 和列目录区分 `CURRENT_DATE`、`CURRENT_TIME`、`CURRENT_TIMESTAMP` 和同名字符串，不接受带参数的函数。
 
 MySQL 目标必须启用 `STRICT_TRANS_TABLES` 或 `STRICT_ALL_TABLES`，同时启用 `innodb_strict_mode`。否则非唯一索引有可能在建表时被截短。驱动核验预览和执行各自使用的会话，不改服务器设置。
 

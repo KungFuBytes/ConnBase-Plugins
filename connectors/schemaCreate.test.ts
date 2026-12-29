@@ -110,6 +110,34 @@ it('preserves literal defaults, unique indexes and separately named constraints 
   }
 });
 
+it('renders only native temporal defaults, matching MySQL precision and automatic update rules',()=>{
+  const render=(engine:'mysql'|'postgresql'|'sqlite',type:string,clock:unknown,flags={})=>
+    createStatements(engine,{...target,...(engine==='postgresql'&&{schema:'audit'})},{
+      ...definition,primaryKey:[],columns:[{name:'a',type,nullable:true,defaultValue:clock as never,...flags}],
+      ...(engine==='mysql'&&{mysql:{charset:'utf8mb4',collation:'utf8mb4_bin'}})}).sql;
+  const time=(value='CURRENT_TIMESTAMP',precision:number|null=null)=>({kind:'clock',value,precision});
+  expect(render('mysql','timestamp(6)',time(undefined,6),{updateClock:true}))
+    .toContain('timestamp(6) NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)');
+  expect(render('mysql','datetime',time())).toContain('datetime DEFAULT CURRENT_TIMESTAMP');
+  expect(render('postgresql','timestamp(4) with time zone',time(undefined,0))).toContain('DEFAULT CURRENT_TIMESTAMP(0)');
+  expect(render('postgresql','timestamp without time zone',time('now'))).toContain('DEFAULT pg_catalog.now()');
+  expect(render('postgresql','time without time zone',time('LOCALTIME',3))).toContain('DEFAULT LOCALTIME(3)');
+  expect(render('sqlite','TEXT',time())).toContain('DEFAULT CURRENT_TIMESTAMP');
+  expect(render('sqlite','TEXT',{kind:'text',value:'CURRENT_TIMESTAMP'})).toContain("DEFAULT 'CURRENT_TIMESTAMP'");
+  for(const bad of [time("CURRENT_TIMESTAMP; SELECT 2"),time('current_timestamp'),time('now()'),time('clock_timestamp'),
+      time(undefined,-1),time(undefined,7),time(undefined,0.5),time(undefined,NaN),{...time(),precision:'2'},
+      {kind:'clock',value:'CURRENT_TIMESTAMP'},{...time(),raw:'CURRENT_TIME'}])
+    expect(()=>render('postgresql','timestamp with time zone',bad)).toThrow();
+  for(const task of [()=>render('sqlite','TEXT',time(undefined,0)),()=>render('sqlite','INTEGER',time()),
+      ()=>render('mysql','timestamp(3)',time()),()=>render('mysql','timestamp(3)',time(undefined,2)),
+      ()=>render('mysql','datetime',time('now')),()=>render('mysql','timestamp(7)',null),
+      ()=>render('mysql','int',null,{updateClock:true}),()=>render('mysql','datetime',time(),{updateClock:false}),
+      ()=>render('postgresql','date',time('CURRENT_DATE',1)),()=>render('postgresql','timestamp with time zone',time('now',1)),
+      ()=>render('postgresql','text',time()),()=>render('postgresql','timestamp without time zone',time(),{updateClock:true}),
+      ()=>render('postgresql','timestamp(7) with time zone',null),()=>render('sqlite','TEXT',time(),{updateClock:true})])
+    expect(task).toThrow();
+});
+
 it('forbids malformed literals, incompatible types and out-of-range constants',()=>{
   const literal=(engine:'mysql'|'sqlite'|'postgresql',type:string,kind:string,value:string)=>
     createStatements(engine,{...target,...(engine==='postgresql'&&{schema:'audit'})},{

@@ -382,6 +382,24 @@ describe('PostgreSQL missing-table creation', () => {
     ]);
   });
 
+  it('accepts the PostgreSQL transaction clock and refuses arbitrary functions and casts',async()=>{
+    const f=fixture();
+    const columns:CreateDefinition['columns']=[...definition.columns,{
+      name:'created',type:'timestamp(3) with time zone',nullable:false,
+      defaultValue:{kind:'clock',value:'now',precision:null},
+    }];
+    f.state.columns=columns;
+    f.state.defaults.set('created','now()');
+    expect(await f.source()).toMatchObject({definition:{columns}});
+    expect((await f.plan({...definition,columns})).sql).toContain('DEFAULT pg_catalog.now()');
+    for(const expr of ['clock_timestamp()','audit.now()','now()::date','CURRENT_TIMESTAMP(7)',
+        'CURRENT_TIMESTAMP(3) + interval \'1 day\'','CURRENT_DATE','LOCALTIME(3)']){
+      f.state.defaults.set('created',expr);
+      await expect(f.source()).rejects.toThrow(/PostgreSQL/);
+    }
+    expect(f.seen.some(sql=>sql.startsWith('CREATE '))).toBe(false);
+  });
+
   it('decodes only typed constant defaults and replays apostrophes and backslashes literally', async () => {
     const f = fixture();
     const defaults: CreateDefinition = { ...definition, columns: [
