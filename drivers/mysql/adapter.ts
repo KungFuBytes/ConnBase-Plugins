@@ -31,6 +31,7 @@ import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { batchDigest, batchOperation, batchRequest, writeBatch, type BatchOperation, type BatchTable, type SqlVerifiedBatch } from '../verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
+import { deleteRequest, deleteRows, type SqlVerifiedDelete } from '../verifiedDelete';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { mysqlBatchIdentity, mysqlReplacementIdentity, mysqlSchemaSession } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
@@ -48,6 +49,7 @@ type TargetJob =
   | { kind: 'append'; req: SqlAppendRequest; produce: Parameters<SqlVerifiedAppend>[1] }
   | { kind: 'merge'; req: Parameters<SqlVerifiedMerge>[0]; produce: Parameters<SqlVerifiedMerge>[1];
       observe: Parameters<SqlVerifiedMerge>[2] }
+  | { kind:'delete'; req:ReturnType<typeof deleteRequest>; beforeCommit:Parameters<SqlVerifiedDelete>[1]; done:(id:string)=>void }
   | { kind: 'replace'; req: Parameters<SqlVerifiedReplace>[0]; review: Parameters<SqlVerifiedReplace>[1];
       verified: Parameters<SqlVerifiedReplace>[2] };
 
@@ -83,7 +85,7 @@ export class MysqlAdapter implements SqlAdapter {
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows,
         'sql.schema-cycle': this.schemaCycle,
-        'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows }),
+        'sql.verified-replace': this.replaceTable, 'sql.verified-delete': this.deleteSelected, 'sql.verified-batch': this.batchRows }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -383,6 +385,19 @@ export class MysqlAdapter implements SqlAdapter {
   private appendRows: SqlVerifiedAppend = (req, produce, parent) =>
     this.transferTarget({ kind: 'append', req, produce }, parent);
 
+  private deleteSelected: SqlVerifiedDelete = async (input, beforeCommit, parent) => {
+    const req = deleteRequest(input, 'mysql');
+    if (this.readOnly || this.config.type !== 'mysql' || !this.controlOptions ||
+        (this.config.database && this.config.database !== req.database)) {
+      throw Error('请选择当前可写连接对应的数据库。');
+    }
+    schemaRequest('mysql', { database: req.database, table: req.table, write: true }, this.readOnly);
+    let result:string|undefined;
+    await this.transferTarget({kind:'delete',req,beforeCommit,done:identity=>{result=identity}},parent);
+    if (!result) throw Error('未收到删除核对回执。');
+    return result;
+  };
+
   private replaceTable: SqlVerifiedReplace = async (input, review, verified, parent) => {
     const req = replaceRequest(input, 'mysql');
     if (this.readOnly || this.config.type !== 'mysql' || !this.controlOptions ||
@@ -419,7 +434,7 @@ export class MysqlAdapter implements SqlAdapter {
       throw Error('仅支持 InnoDB 基表。');
     }
     const updating = 'mode' in req && (req.mode==='update' || req.mode==='upsert');
-    await this.verifyNoTriggers(db, req, kind==='replace' || (kind==='batch' && updating));
+    await this.verifyNoTriggers(db, req, kind==='delete' || kind==='replace' || (kind==='batch' && updating));
     if (kind==='merge' || kind==='batch') await this.verifyMergeTarget(db, req, updating);
     const [indexes] = await db.query<RowDataPacket[]>('SHOW INDEX FROM '+target);
     const primary = indexes.filter(r => r.Key_name === 'PRIMARY');
@@ -434,7 +449,7 @@ export class MysqlAdapter implements SqlAdapter {
   private async runTransfer(job: TargetJob, signal: AbortSignal) {
     const req = job.kind==='batch' ? job.tables[0] : job.req;
     const preview = job.kind==='batch' ? job.operation.action==='inspect' :
-      (job.kind==='merge' || job.kind==='replace') && job.req.preview;
+      (job.kind==='merge' || job.kind==='delete' || job.kind==='replace') && job.req.preview;
     this.ensurePool();
     if (this.readOnly) throw Error('只读连接不能写入。');
     const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false,jsonStrings:true});
@@ -445,7 +460,7 @@ export class MysqlAdapter implements SqlAdapter {
     signal.addEventListener('abort',cancel,{once:true});
     try {
       signal.throwIfAborted();
-      if (job.kind === 'replace' || job.kind==='batch') {
+      if (job.kind==='delete' || job.kind === 'replace' || job.kind==='batch') {
         await db.query('SET SESSION lock_wait_timeout=10, innodb_lock_wait_timeout=10');
         await db.query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       } else if (job.kind === 'merge' && !preview) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -457,7 +472,7 @@ export class MysqlAdapter implements SqlAdapter {
         signal.throwIfAborted();
         const target = qualifyTable(table.table,'mysql',table.database);
         await db.query('SELECT 1 FROM '+target+' LIMIT 0' +
-          ((job.kind==='replace' || job.kind==='batch') && !preview ? ' FOR UPDATE' : ''));
+          ((job.kind==='delete' || job.kind==='replace' || job.kind==='batch') && !preview ? ' FOR UPDATE' : ''));
       }
       for (const table of ordered) await this.verifyTransferTable(db,table,job.kind);
       const write: Parameters<typeof verifiedBatches>[2] = async (sql,args) => {
@@ -481,6 +496,9 @@ export class MysqlAdapter implements SqlAdapter {
           job.operation.verified();
         }
         job.done(digest);
+      } else if (job.kind === 'delete') {
+        const id=await mysqlReplacementIdentity(db,job.req,true);
+        job.done(await deleteRows('mysql',job.req,id,job.beforeCommit,signal,{select,write}));
       } else if (job.kind === 'replace') {
         const identity = await mysqlReplacementIdentity(db, job.req);
         await replaceRows('mysql', job.req, identity, job.review, job.verified, signal, { write, select });

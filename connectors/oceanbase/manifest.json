@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.oceanbase",
-  "version": "2.0.24",
+  "version": "2.0.25",
   "name": "OceanBase",
   "description": "连接 OceanBase 的 MySQL 租户。",
   "author": "ConnBase",

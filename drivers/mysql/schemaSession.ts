@@ -13,7 +13,7 @@ const unsupportedColumns = '整表覆盖不支持自增列、生成列、不可�
 
 const simpleNames = (names: string[]) => names.every(c => schemaName('mysql', c)) && new Set(names).size === names.length;
 
-async function inspect(db: Connection, req: SchemaRequest, replacing = false): Promise<SchemaInspection> {
+async function inspect(db: Connection, req: SchemaRequest, replacing = false, deleting = false): Promise<SchemaInspection> {
   const { database, table } = req;
   const target = qualifyTable(table, 'mysql', database);
   const catalog = async (sql: string) => (await db.execute<RowDataPacket[]>({ sql, timeout: 15000 }, [database, table]))[0];
@@ -35,7 +35,7 @@ async function inspect(db: Connection, req: SchemaRequest, replacing = false): P
     'WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION');
   const exposed = raw.filter(c => !/\bINVISIBLE\b/i.test(String(c.EXTRA)));
   if (replacing && (exposed.length !== raw.length || raw.some(c =>
-    c.GENERATION_EXPRESSION !== '' || typeof c.EXTRA !== 'string' || /\b(auto_increment|on update)\b/i.test(c.EXTRA)))) {
+    c.GENERATION_EXPRESSION !== '' || typeof c.EXTRA !== 'string' || (!deleting && /\b(auto_increment|on update)\b/i.test(c.EXTRA))))) {
     throw Error(unsupportedColumns);
   }
   if (!raw.length || visible.length !== exposed.length || visible.some((v,i) => v.name !== exposed[i].COLUMN_NAME)) {
@@ -126,7 +126,7 @@ export async function mysqlBatchIdentity(db: Connection, req: SqlAppendRequest):
   return schemaDigest(snapshot.revision,id);
 }
 
-export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
+export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest, deleting = false): Promise<string> {
   const { database, table } = req;
   const name = innodbName(database,table);
   const id=await generation(db,req);
@@ -136,7 +136,7 @@ export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendReq
     '(UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?) OR (CONSTRAINT_SCHEMA=? AND TABLE_NAME=?) LIMIT 1',
     [name, name, database, table, database, table]).catch(() => { throw Error(blocked); });
   if (links.length) throw Error('整表覆盖不支持入站或出站外键。');
-  const snapshot = await inspect(db, { database, table, write: false }, true).catch(error => {
+  const snapshot = await inspect(db, { database, table, write: false }, true, deleting).catch(error => {
     if (error instanceof Error && error.message === unsupportedColumns) throw error;
     throw Error(unavailable);
   });

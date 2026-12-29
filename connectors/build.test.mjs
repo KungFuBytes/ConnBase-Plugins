@@ -43,7 +43,9 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     assert.equal(runtime.profile.capabilities.includes('sql.verified-merge'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-merge'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-replace'), canMerge);
+    assert.equal(runtime.profile.capabilities.includes('sql.verified-delete'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-replace'] === 'function', canMerge);
+    assert.equal(typeof db.capabilities?.['sql.verified-delete'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-batch'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-batch'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.schema-cycle'),canMerge);
@@ -54,6 +56,7 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
       }, '127.0.0.1', runtime.defaultPort, false);
       assert.equal(read.capabilities['sql.verified-merge'], undefined);
       assert.equal(read.capabilities['sql.verified-replace'], undefined);
+      assert.equal(read.capabilities['sql.verified-delete'], undefined);
       assert.equal(read.capabilities['sql.verified-batch'], undefined);
       assert.equal(read.capabilities['sql.schema-cycle'], undefined);
       assert.equal(typeof read.capabilities['sql.schema-session'], 'function');

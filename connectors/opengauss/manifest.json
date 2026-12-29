@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.opengauss",
-  "version": "2.0.22",
+  "version": "2.0.23",
   "name": "openGauss",
   "description": "连接 openGauss 数据库。",
   "author": "ConnBase",

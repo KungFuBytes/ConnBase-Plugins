@@ -29,6 +29,7 @@ import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
 import { batchDigest, batchOperation, batchRequest, writeBatch, type SqlVerifiedBatch } from '../verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
+import { deleteRequest, deleteRows, type SqlVerifiedDelete } from '../verifiedDelete';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
 import { lockedSchemaWork, postgresBatchIdentity, runDesignerDDL, designerStatements } from './schemaSession';
 import { createRequest, type CreateResult, type SqlSchemaCreate } from '../schemaCreate';
@@ -80,7 +81,7 @@ export class PostgresAdapter implements SqlAdapter {
         'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows,
-        'sql.verified-replace': this.replaceTable, 'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }),
+        'sql.verified-replace': this.replaceTable, 'sql.verified-delete': this.deleteSelected, 'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }),
       ...(!this.readOnly && { 'sql.manual-transaction': (database?: string) => this.startTransaction(database) }),
     };
   }
@@ -195,6 +196,35 @@ export class PostgresAdapter implements SqlAdapter {
       async (text,values) => (await db.query({text,values})).rowCount ?? -1,
       async (text,values) => (await db.query({text,values,rowMode:'array',types:transferTypes})).rows,signal));
   });
+
+  private deleteSelected: SqlVerifiedDelete = async (input, beforeCommit, parent) => {
+    const req = deleteRequest(input, 'postgresql');
+    if (this.readOnly || this.config.type !== 'postgresql' || (this.config.database && this.config.database !== req.database)) {
+      throw Error('请选择当前可写连接对应的数据库。');
+    }
+    const { database, table, schema = 'public' } = req;
+    const scope = schemaRequest('postgresql', { database, table, schema, write: true }, this.readOnly);
+    let result:string|undefined;
+    await this.transactionSession(database, parent, req.preview, (db, signal) =>
+      lockedSchemaWork(db, { ...scope, write: !req.preview }, async session => {
+        const { structure, revision } = await session.inspect();
+        verifyFields(structure.columns.map(c => c.name).sort(), [...req.fields].sort());
+        const target = qualifyTable(table, 'postgresql', database, schema);
+        const pk = await db.query(verifiedPrimaryKeySql, [target]);
+        verifyFields(pk.rows.map(row => String(row.attname)).sort(), [...req.keys].sort());
+        result=await deleteRows('postgresql', req, revision, beforeCommit, signal, {
+          async select(text, values) {
+            return (await db.query({ text, values, rowMode: 'array', types: transferTypes })).rows;
+          },
+          async write(text, values) {
+            if (req.preview) throw Error('预览不能写入。');
+            return (await db.query({ text, values })).rowCount ?? -1;
+          },
+        });
+      }, signal, 'delete'));
+    if (!result) throw Error('未收到删除核对回执。');
+    return result;
+  };
 
   private replaceTable: SqlVerifiedReplace = async (input, review, verified, parent) => {
     const req = replaceRequest(input, 'postgresql');

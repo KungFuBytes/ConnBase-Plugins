@@ -86,7 +86,7 @@ async function relation(db: Client, req: SchemaRequest, lock=req.write?'AccessEx
   return rows[0];
 }
 
-type InspectionScope = 'all' | 'reference' | 'replace';
+type InspectionScope = 'all' | 'reference' | 'replace' | 'delete';
 
 export async function postgresBatchIdentity(db:Client,req:SchemaRequest) {
   const result=await inspectTable(db,req,undefined,'all',req.write?'ShareRowExclusiveLock':'AccessShareLock');
@@ -155,6 +155,9 @@ async function inspectTable(db: Client, req: SchemaRequest, expected: number|und
     WHERE con.conrelid=$1 OR con.confrelid=$1 ORDER BY con.oid, k.pos`, [oid]);
   // The public structure lists outgoing keys only. DELETE can affect children in
   // another schema, including children with internal CASCADE triggers.
+  if (scope === 'delete' && (constraints.some(c => c.contype === 'f') || attrs.some(a=>a.attgenerated!==''))) {
+    throw Error('所选删除不支持入站或出站外键、生成列。');
+  }
   if (scope === 'replace' && (constraints.some(c => c.contype === 'f') ||
       attrs.some(a => a.attgenerated !== '' || a.attidentity !== '' || /\bnextval\s*\(/i.test(a.def ?? '')))) {
     throw Error('整表覆盖不支持入站或出站外键、生成列、标识列或序列默认值。');

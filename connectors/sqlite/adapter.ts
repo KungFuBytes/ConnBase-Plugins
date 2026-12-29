@@ -25,6 +25,7 @@ import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
 import { batchDigest, batchOperation, batchRequest, writeBatch, type BatchTable, type SqlVerifiedBatch } from '../../drivers/verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../../drivers/verifiedReplace';
+import { deleteRequest, deleteRows, type SqlVerifiedDelete } from '../../drivers/verifiedDelete';
 import { schemaDigest, schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
 import { checkReplacementValues, replacementIdentity } from './replaceTable';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
@@ -128,7 +129,7 @@ export class SqliteAdapter implements SqlAdapter {
         'sql.catalog-search': this.catalogSearch }),
       'sql.bound-query': this.executeBound,
       ...(!this.readOnly && {'sql.verified-append': this.appendRows, 'sql.verified-merge': this.mergeRows}),
-      ...(!this.readOnly && config.type === 'sqlite' && { 'sql.verified-replace': this.replaceTable,
+      ...(!this.readOnly && config.type === 'sqlite' && { 'sql.verified-replace': this.replaceTable, 'sql.verified-delete': this.deleteSelected,
         'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }) };
   }
 
@@ -345,6 +346,37 @@ export class SqliteAdapter implements SqlAdapter {
         },
       });
     });
+  };
+
+  private deleteSelected: SqlVerifiedDelete = async (input, beforeCommit, parent) => {
+    if (this.readOnly) throw Error('只读连接不能删除目标记录。');
+    const req = deleteRequest(input, 'sqlite');
+    let result:string|undefined;
+    await this.structureWork(req.database, parent, async (current, write, signal) => {
+      requireUtf8(current());
+      const identity = replacementIdentity(current(), req, this.schemaStorage());
+      const bind = (args: unknown[]) => args.map(v => typeof v === 'boolean' ? Number(v) : v);
+      result=await deleteRows('sqlite', req, identity, async () => {
+        signal.throwIfAborted();
+        this.verifyFileStamp();
+        await beforeCommit();
+      }, signal, {
+        async select(sql, args) {
+          const stmt = current().prepare(sql, bind(args));
+          try {
+            const rows: unknown[][] = [];
+            while (stmt.step()) rows.push(stmt.get());
+            return rows;
+          } finally { stmt.free(); }
+        },
+        async write(sql, args) {
+          if (req.preview) throw Error('预览不能写入。');
+          return write(sql, bind(args));
+        },
+      });
+    });
+    if (!result) throw Error('未收到删除核对回执。');
+    return result;
   };
 
   private replaceTable: SqlVerifiedReplace = async (input, review, verified, parent) => {
