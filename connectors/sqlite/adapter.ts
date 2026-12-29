@@ -23,9 +23,9 @@ import { randomUUID } from 'node:crypto';
 import { consumeRows, verifiedBatches, verifyFields, type SqlRowStream, type SqlVerifiedAppend } from '../../drivers/tableStream';
 import type { SqlVerifiedMerge } from '../../drivers/tableStream';
 import { mergeBatches, mergeRequest } from '../../drivers/verifiedMerge';
-import { batchRequest, writeBatch, type BatchTable, type SqlVerifiedBatch } from '../../drivers/verifiedBatch';
+import { batchDigest, batchOperation, batchRequest, writeBatch, type BatchTable, type SqlVerifiedBatch } from '../../drivers/verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../../drivers/verifiedReplace';
-import { schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
+import { schemaDigest, schemaRequest, withSchemaWork, type SqlSchemaSession } from '../../drivers/schemaSession';
 import { checkReplacementValues, replacementIdentity } from './replaceTable';
 import { inspectSqlite, verifyIndexOwners } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../../drivers/schemaCreate';
@@ -401,36 +401,74 @@ export class SqliteAdapter implements SqlAdapter {
     }
   }
 
-  private batchRows: SqlVerifiedBatch = async (input, work, verified, parent) => {
+  private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='sqlite') throw Error('当前连接无法提交整批传输。');
+    const operation=batchOperation(action);
     const tables = batchRequest(input, 'sqlite');
-    await this.structureWork(tables[0].database, parent, async (current, write, signal) => {
-      requireUtf8(current());
-      for (const table of tables) this.verifyMergeTable(current(),table);
-      const bind = (args: unknown[]) => args.map(v => typeof v==='boolean' ? Number(v) : v);
-      const decode = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
-      await writeBatch('sqlite',tables,work,signal,table=>({
-        async select(sql,args) {
-          const stmt = current().prepare(sql,bind(args));
-          try {
-            const rows: unknown[][] = [];
-            while (stmt.step()) {
-              const row = stmt.get();
-              rows.push(table.mode==='append' ? row : row.map(v=>typeof v==='string'
-                ? decode.decode(Buffer.from(v,'hex')) : v));
-            }
-            return rows;
-          } finally { stmt.free(); }
-        },
-        async write(sql,args) { return write(sql,bind(args)); },
-      }));
-      // Deferred constraints must also succeed before the host sees verification.
-      const check = current().prepare('PRAGMA main.foreign_key_check');
-      try { if (check.step()) throw Error('批次外键检查未通过。'); }
-      finally { check.free(); }
-      this.verifyFileStamp();
-      signal.throwIfAborted();
-      verified();
+    return this.exclusive(parent, async (original,signal)=>{
+      this.checkStructureSession(original,tables[0].database);
+      requireUtf8(original);
+      const inspect=operation.action==='inspect';
+      const db=inspect?original:await writableCopy(original);
+      let readTransaction=false;
+      try {
+        db.run(inspect?'BEGIN':'BEGIN IMMEDIATE');
+        readTransaction=inspect;
+        this.verifyFileStamp();
+        // DROP/CREATE can reuse a root page. sql.js export resets the copy's
+        // schema cookie, so use the original under this same exclusive lease.
+        const generation=original.exec('PRAGMA main.schema_version')[0]?.values[0]?.[0];
+        if (!Number.isSafeInteger(generation)) throw Error('无法确认 SQLite 表结构版本。');
+        const storage=this.schemaStorage();
+        const revisions=tables.map(table=>{
+          this.verifyMergeTable(db,table);
+          return schemaDigest(inspectSqlite(db,table.database,table.table,true,storage).revision,generation);
+        });
+        const digest=batchDigest(tables,revisions,operation);
+        signal.throwIfAborted();
+        if (operation.action==='inspect') return digest;
+        let modified=false;
+        const bind = (args: unknown[]) => args.map(v => typeof v==='boolean' ? Number(v) : v);
+        const decode = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
+        await writeBatch('sqlite',tables,operation.work,signal,table=>({
+          async select(sql,args) {
+            const stmt = db.prepare(sql,bind(args));
+            try {
+              const rows: unknown[][] = [];
+              while (stmt.step()) {
+                const row = stmt.get();
+                rows.push(table.mode==='append' ? row : row.map(v=>typeof v==='string'
+                  ? decode.decode(Buffer.from(v,'hex')) : v));
+              }
+              return rows;
+            } finally { stmt.free(); }
+          },
+          async write(sql,args) {
+            db.run(sql,bind(args));
+            modified=true;
+            return db.getRowsModified();
+          },
+        }));
+        // Deferred constraints must also succeed before the host sees verification.
+        const check = db.prepare('PRAGMA main.foreign_key_check');
+        try { if (check.step()) throw Error('批次外键检查未通过。'); }
+        finally { check.free(); }
+        this.verifyFileStamp();
+        signal.throwIfAborted();
+        operation.verified();
+        signal.throwIfAborted();
+        if (modified) {
+          db.run('COMMIT');
+          this.saveToDisk(db);
+          this.db=db;
+          try { original.close(); }
+          catch { throw new SqliteSessionError('提交结果未知，请先核对目标表。'); }
+        }
+        return digest;
+      } finally {
+        if (readTransaction) db.run('ROLLBACK');
+        if (this.db!==db) db.close();
+      }
     });
   };
 

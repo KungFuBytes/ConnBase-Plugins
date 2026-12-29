@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ConnectionConfig } from '../../sdk/driver';
-import type { SqlVerifiedBatch } from '../../drivers/verifiedBatch';
+import type { SqlVerifiedBatch, BatchPush, BatchTable } from '../../drivers/verifiedBatch';
 import { SqliteAdapter } from './adapter';
 
 vi.mock('sql.js/dist/sql-wasm.wasm?url&inline', async () => {
@@ -17,7 +17,11 @@ const members = {...owner, table:'members', fields:['id','team'], mode:'upsert' 
 const tables = [owner, members];
 const noop = async () => {};
 const signal = new AbortController().signal;
-let db: SqliteAdapter, batch: SqlVerifiedBatch, path: string, directory: string;
+let db: SqliteAdapter, transfer: SqlVerifiedBatch, path: string, directory: string;
+async function batch(tables:BatchTable[], work:(push:BatchPush)=>Promise<void>, verified:()=>void, signal:AbortSignal) {
+  const digest = await transfer(tables,{action:'inspect'},signal);
+  return transfer(tables,{action:'apply',digest,work,verified},signal);
+}
 async function run(sql: string) {
   const result = await db.executeQuery(sql);
   expect(result.hasError, result.results[0]?.error).toBe(false);
@@ -28,7 +32,7 @@ beforeEach(async () => {
   path = join(directory, 'batch.sqlite');
   db = new SqliteAdapter({type:'sqlite',filePath:path} as ConnectionConfig);
   await db.connect();
-  batch = db.capabilities['sql.verified-batch'] as SqlVerifiedBatch;
+  transfer = db.capabilities['sql.verified-batch'] as SqlVerifiedBatch;
   await run('CREATE TABLE teams(id INTEGER PRIMARY KEY,lead INTEGER REFERENCES members(id));' +
     'CREATE TABLE members(id INTEGER PRIMARY KEY,team INTEGER REFERENCES teams(id),CHECK(id>0));' +
     'INSERT INTO teams VALUES (7,NULL);INSERT INTO members VALUES (10,7)');
@@ -37,6 +41,33 @@ afterEach(async () => {
   await db.disconnect();
   await unlink(path);
   await rmdir(directory);
+});
+
+it('inspects without writing, rejects obsolete calls and revalidates a reused SQLite root page',async()=>{
+  const before=await readFile(path);
+  const work=vi.fn(noop),verified=vi.fn();
+  const digest=await transfer(tables,{action:'inspect'},signal);
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  expect(await readFile(path)).toEqual(before);
+  await expect(Reflect.apply(transfer,null,[tables,work,verified,signal])).rejects.toThrow();
+  await expect(transfer(tables,{action:'inspect',work} as never,signal)).rejects.toThrow();
+  await expect(transfer(tables,{action:'apply',work,verified,digest:'short'},signal)).rejects.toThrow();
+  const roots=()=>run("SELECT rootpage FROM main.sqlite_schema WHERE name='members'");
+  const pages=await roots();
+  await run('DROP TABLE members');
+  await run('CREATE TABLE members(id INTEGER PRIMARY KEY,team INTEGER REFERENCES teams(id),CHECK(id>0))');
+  expect(await roots()).toEqual(pages);
+  await expect(transfer(tables,{action:'apply',digest,work,verified},signal))
+    .rejects.toThrow('目标表身份或结构已变化，请重新预检。');
+  const token=await transfer(tables,{action:'inspect'},signal);
+  await run('ALTER TABLE members RENAME TO removed');
+  await run('CREATE TABLE members(id INTEGER PRIMARY KEY,team INTEGER REFERENCES teams(id),CHECK(id>0))');
+  const changed=await readFile(path);
+  await expect(transfer(tables,{action:'apply',digest:token,work,verified},signal))
+    .rejects.toThrow('目标表身份或结构已变化，请重新预检。');
+  expect(await readFile(path)).toEqual(changed);
+  expect(work).not.toHaveBeenCalled();
+  expect(verified).not.toHaveBeenCalled();
 });
 
 it('interleaves two mutually referencing tables and observes each merge before committing once', async () => {
@@ -88,7 +119,7 @@ it('validates all tables before producing, never allows late calls',async () => 
     await expect(batch(input as typeof tables,work,noop,signal)).rejects.toThrow();
   }
   expect(work).not.toHaveBeenCalled();
-  let late!: Parameters<Parameters<SqlVerifiedBatch>[1]>[0];
+  let late!: BatchPush;
   await batch(tables,async push => {
     late=push;
     await push(0,[{id:1,lead:null}],noop);

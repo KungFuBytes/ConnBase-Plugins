@@ -27,10 +27,10 @@ import { boundError, validateBoundSql, type BoundValue } from '../boundSql';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
-import { batchRequest, writeBatch, type SqlVerifiedBatch } from '../verifiedBatch';
+import { batchDigest, batchOperation, batchRequest, writeBatch, type SqlVerifiedBatch } from '../verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
-import { lockedSchemaWork, runDesignerDDL, designerStatements } from './schemaSession';
+import { lockedSchemaWork, postgresBatchIdentity, runDesignerDDL, designerStatements } from './schemaSession';
 import { createRequest, type CreateResult, type SqlSchemaCreate } from '../schemaCreate';
 import { postgresCreate } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
@@ -210,33 +210,45 @@ export class PostgresAdapter implements SqlAdapter {
     verifyFields(pk.rows.map(row => String(row.attname)).sort(), [...keys].sort());
   }
 
-  private batchRows: SqlVerifiedBatch = async (input, work, verified, parent) => {
+  private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='postgresql') throw Error('当前连接不能提交整批传输。');
+    const operation=batchOperation(action);
+    const inspect=operation.action==='inspect';
     const tables = batchRequest(input,'postgresql');
     const {database,schema='public'} = tables[0];
     if (/^(pg_|information_schema$)/i.test(schema)) throw Error('不能写入系统目录。');
-    await this.transactionSession(database,parent,false,async(db,signal)=>{
+    let digest:string|undefined;
+    await this.transactionSession(database,parent,inspect,async(db,signal)=>{
+      if (inspect) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       await db.query('SET LOCAL search_path = pg_catalog');
       await db.query("SET LOCAL lock_timeout = '10s'");
-      const role = await db.query("SELECT current_setting('session_replication_role') AS role");
-      if (role.rows[0]?.role!=='origin') throw Error('无法确认 PostgreSQL 外键检查已启用。');
-      const ordered = tables.map(t=>({target:qualifyTable(t.table,'postgresql',database,schema),keys:t.keys}))
+      const ordered = tables.map(t=>({target:qualifyTable(t.table,'postgresql',database,schema),keys:t.keys,table:t.table}))
         .sort((a,b)=>a.target<b.target?-1:a.target>b.target?1:0);
       for (const {target} of ordered) {
         signal.throwIfAborted();
-        await db.query('LOCK TABLE ONLY '+target+' IN SHARE ROW EXCLUSIVE MODE');
+        await db.query('LOCK TABLE ONLY '+target+(inspect?' IN ACCESS SHARE MODE':' IN SHARE ROW EXCLUSIVE MODE'));
       }
-      for (const {target,keys} of ordered) await this.verifyMergeTable(db,target,keys);
+      const role = await db.query("SELECT current_setting('session_replication_role') AS role");
+      if (role.rows[0]?.role!=='origin') throw Error('无法确认 PostgreSQL 外键检查已启用。');
+      const revisions:string[]=[];
+      for (const {target,keys,table} of ordered) {
+        await this.verifyMergeTable(db,target,keys);
+        revisions.push(await postgresBatchIdentity(db,{database,schema,table,write:!inspect}));
+      }
+      digest=batchDigest(tables,revisions,operation);
+      if (operation.action==='inspect') return;
       await db.query('SET CONSTRAINTS ALL IMMEDIATE');
-      await writeBatch('postgresql',tables,work,signal,()=>({
+      await writeBatch('postgresql',tables,operation.work,signal,()=>({
         async select(text,values) {
           return (await db.query({text,values,rowMode:'array',types:transferTypes})).rows;
         },
         async write(text,values) { return (await db.query({text,values})).rowCount ?? -1; },
       }));
       signal.throwIfAborted();
-      verified();
+      operation.verified();
     });
+    if (!digest) throw Error('未获取目标表结构版本。');
+    return digest;
   };
 
   private mergeRows: SqlVerifiedMerge = async (input, produce, observe, parent) => {

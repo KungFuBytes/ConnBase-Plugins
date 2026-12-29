@@ -1,18 +1,41 @@
 import { createHash } from 'node:crypto';
 import { verifiedBatches, type SqlAppendRequest, type SqlBatch, type SqlMergeMode, type SqlMergeObservation } from './tableStream';
 import { mergeBatches, mergeRequest } from './verifiedMerge';
+import { schemaDigest } from './schemaSession';
 
 export type BatchTable = SqlAppendRequest & { mode: 'append' | SqlMergeMode };
 type Engine = 'mysql' | 'postgresql' | 'sqlite';
 type Observe = (entries:SqlMergeObservation[]) => Promise<void>;
-type BatchPush = (index:number, rows:SqlBatch, observe:Observe) => Promise<void>;
+export type BatchPush = (index:number, rows:SqlBatch, observe:Observe) => Promise<void>;
+type Work = (push:BatchPush)=>Promise<void>;
+export type BatchOperation = {action:'inspect'} | {action:'apply';digest:string;work:Work;verified:()=>void};
 export type SqlVerifiedBatch = (
-  tables:BatchTable[], work:(push:BatchPush)=>Promise<void>, verified:()=>void, signal:AbortSignal
-)=>Promise<void>;
+  tables:BatchTable[], operation:BatchOperation, signal:AbortSignal
+)=>Promise<string>;
 
 type Access = Parameters<typeof mergeBatches>[5];
 const invalid = '同一事务需要同库同 Schema 的 2 至 8 张不同目标表和完整主键。';
 const stopped = '同一事务的批次未全部成功完成，请按顺序逐批写入。';
+
+export function batchOperation(input:BatchOperation):BatchOperation {
+  if (input && typeof input==='object') {
+    const names = Object.keys(input);
+    if (input.action==='inspect' && names.length===1 && names[0]==='action') return {action:'inspect'};
+    if (input.action==='apply' && names.length===4 && names.every(k=>['action','digest','work','verified'].includes(k)) &&
+        typeof input.digest==='string' && /^[a-f0-9]{64}$/.test(input.digest) &&
+        typeof input.work==='function' && typeof input.verified==='function') {
+      return {action:'apply',digest:input.digest,work:input.work,verified:input.verified};
+    }
+  }
+  throw Error('整批事务需要有效的预检或写入请求。');
+}
+
+export function batchDigest(tables:BatchTable[], revisions:string[], operation:BatchOperation) {
+  if (tables.length!==revisions.length || revisions.some(value=>!/^[a-f0-9]{64}$/.test(value))) throw Error(invalid);
+  const digest = schemaDigest('verified-batch',tables,revisions);
+  if (operation.action==='apply' && digest!==operation.digest) throw Error('目标表身份或结构已变化，请重新预检。');
+  return digest;
+}
 
 export function batchRequest(input:BatchTable[], engine:Engine):BatchTable[] {
   if (!Array.isArray(input) || input.length<2 || input.length>8) throw Error(invalid);
@@ -36,7 +59,7 @@ export function batchRequest(input:BatchTable[], engine:Engine):BatchTable[] {
 
 // The adapter pins all target tables and owns the one transaction. Work may
 // alternate tables, never overlap writes or recover from a rejected push.
-export async function writeBatch(engine:Engine, tables:BatchTable[], work:Parameters<SqlVerifiedBatch>[1],
+export async function writeBatch(engine:Engine, tables:BatchTable[], work:Work,
   signal:AbortSignal, access:(table:BatchTable)=>Access) {
   let busy = false, closed = false, failed = false;
   const seen = tables.map(()=>new Set<string>());

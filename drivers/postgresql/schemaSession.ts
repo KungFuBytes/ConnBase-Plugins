@@ -67,7 +67,7 @@ export async function runDesignerDDL(db: Client, req: DDLChangeRequest, statemen
   }
 }
 
-async function relation(db: Client, req: SchemaRequest) {
+async function relation(db: Client, req: SchemaRequest, lock=req.write?'AccessExclusiveLock':'AccessShareLock') {
   const { rows } = await db.query(`
     SELECT inet_server_addr()::text AS server, inet_server_port() AS port,
            d.oid AS dbid, n.oid AS namespace, t.oid, t.relfilenode, t.relowner, t.reltype, t.relam, t.relnatts,
@@ -81,16 +81,23 @@ async function relation(db: Client, req: SchemaRequest) {
       AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid=t.oid AND NOT tgisinternal)
       AND EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='relation'
         AND database=d.oid AND relation=t.oid AND mode=$4 AND granted)`,
-  [req.database, req.schema, req.table, req.write ? 'AccessExclusiveLock' : 'AccessShareLock']);
+  [req.database, req.schema, req.table, lock]);
   if (rows.length !== 1) throw Error('仅支持普通持久表，不能包含继承、分区、行级安全、重写规则或用户触发器。');
   return rows[0];
 }
 
 type InspectionScope = 'all' | 'reference' | 'replace';
 
-async function inspectTable(db: Client, req: SchemaRequest, oid: number, scope: InspectionScope): Promise<SchemaInspection> {
-  const rel = await relation(db, req);
-  if (rel.oid !== oid) throw Error('目标表身份已改变。');
+export async function postgresBatchIdentity(db:Client,req:SchemaRequest) {
+  const result=await inspectTable(db,req,undefined,'all',req.write?'ShareRowExclusiveLock':'AccessShareLock');
+  return result.revision;
+}
+
+async function inspectTable(db: Client, req: SchemaRequest, expected: number|undefined, scope: InspectionScope,
+  lock?:string): Promise<SchemaInspection> {
+  const rel = await relation(db, req, lock);
+  const oid=rel.oid;
+  if (!Number.isInteger(oid) || (expected!==undefined && oid!==expected)) throw Error('目标表身份已改变。');
   // Use catalog types and attnums instead of parsing SQL or guessing a primary key by its name.
   const { rows: attrs } = await db.query(`
     SELECT a.attnum, a.attname, a.atttypid, a.atttypmod, a.attcollation, a.attidentity, a.attgenerated,

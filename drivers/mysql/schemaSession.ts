@@ -102,10 +102,10 @@ async function inspect(db: Connection, req: SchemaRequest, replacing = false): P
 
 // The caller owns the transfer transaction and holds the table metadata lock.
 // A second START TRANSACTION here would implicitly commit that transaction.
-export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
+const blocked = '无法核对 InnoDB 表身份、隔离级别或跨库外键，请检查 PROCESS 权限及目标表是否分区。';
+async function generation(db: Connection, req: SqlAppendRequest): Promise<string> {
   const { database, table } = req;
   const name = database + '/' + table;
-  const blocked = '无法核对 InnoDB 表身份、隔离级别或跨库外键，请检查 PROCESS 权限及目标表是否分区。';
   const [ids] = await db.execute<RowDataPacket[]>(
     'SELECT NAME, CAST(TABLE_ID AS CHAR) AS generation, DATABASE() AS db_name, ' +
     '@@SESSION.transaction_isolation AS isolation_level, @@SESSION.foreign_key_checks AS foreign_checks, ' +
@@ -116,6 +116,19 @@ export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendReq
   if (ids.length !== 1 || id.NAME !== name || !/^[1-9]\d*$/.test(id.generation) ||
       id.db_name !== database || id.isolation_level !== 'REPEATABLE-READ' ||
       String(id.foreign_checks) !== '1' || String(id.unique_checks) !== '1') throw Error(blocked);
+  return id.generation;
+}
+
+export async function mysqlBatchIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
+  const id=await generation(db,req);
+  const snapshot=await inspect(db,{database:req.database,table:req.table,write:false});
+  return schemaDigest(snapshot.revision,id);
+}
+
+export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendRequest): Promise<string> {
+  const { database, table } = req;
+  const name = database + '/' + table;
+  const id=await generation(db,req);
   const [links] = await db.execute<RowDataPacket[]>(
     'SELECT 1 FROM information_schema.INNODB_FOREIGN WHERE FOR_NAME=? OR REF_NAME=? ' +
     'UNION ALL SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE ' +
@@ -128,7 +141,7 @@ export async function mysqlReplacementIdentity(db: Connection, req: SqlAppendReq
   });
   if (snapshot.structure.foreignKeys.length) throw Error('整表覆盖不支持入站或出站外键。');
   verifyFields(snapshot.structure.columns.map(c => c.name).sort(), [...req.fields].sort());
-  return schemaDigest(snapshot.revision, id.generation);
+  return schemaDigest(snapshot.revision, id);
 }
 
 export async function mysqlSchemaSession(options: ConnectionOptions, req: SchemaRequest,

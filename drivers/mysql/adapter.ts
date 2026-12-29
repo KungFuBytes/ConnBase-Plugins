@@ -29,10 +29,10 @@ import { createConnection } from 'mysql2';
 import { consumeRows, verifiedBatches, verifyFields, withCancellation, type SqlRowStream, type SqlVerifiedAppend } from '../tableStream';
 import type { SqlAppendRequest, SqlVerifiedMerge } from '../tableStream';
 import { mergeBatches, mergeRequest } from '../verifiedMerge';
-import { batchRequest, writeBatch, type BatchTable, type SqlVerifiedBatch } from '../verifiedBatch';
+import { batchDigest, batchOperation, batchRequest, writeBatch, type BatchOperation, type BatchTable, type SqlVerifiedBatch } from '../verifiedBatch';
 import { replaceRequest, replaceRows, type SqlVerifiedReplace } from '../verifiedReplace';
 import { schemaRequest, type SqlSchemaSession } from '../schemaSession';
-import { mysqlReplacementIdentity, mysqlSchemaSession } from './schemaSession';
+import { mysqlBatchIdentity, mysqlReplacementIdentity, mysqlSchemaSession } from './schemaSession';
 import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
 import { mysqlSchemaCreate } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
@@ -43,7 +43,7 @@ import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataP
 export type { RowDataPacket } from 'mysql2/promise';
 
 type TargetJob =
-  | { kind: 'batch'; tables: BatchTable[]; work: Parameters<SqlVerifiedBatch>[1]; verified: Parameters<SqlVerifiedBatch>[2] }
+  | { kind: 'batch'; tables: BatchTable[]; operation: BatchOperation; done:(digest:string)=>void }
   | { kind: 'append'; req: SqlAppendRequest; produce: Parameters<SqlVerifiedAppend>[1] }
   | { kind: 'merge'; req: Parameters<SqlVerifiedMerge>[0]; produce: Parameters<SqlVerifiedMerge>[1];
       observe: Parameters<SqlVerifiedMerge>[2] }
@@ -387,11 +387,15 @@ export class MysqlAdapter implements SqlAdapter {
     await this.transferTarget({ kind: 'merge', req, produce, observe }, parent);
   };
 
-  private batchRows: SqlVerifiedBatch = async (input, work, verified, parent) => {
+  private batchRows: SqlVerifiedBatch = async (input, action, parent) => {
     if (this.readOnly || this.config.type!=='mysql' || !this.controlOptions) throw Error('当前连接无法提交整批传输。');
+    const operation=batchOperation(action);
     const tables=batchRequest(input,'mysql');
     if (SYSTEM_MYSQL_DBS.has(tables[0].database.toLowerCase())) throw Error('不能写入系统目录。');
-    await this.transferTarget({kind:'batch',tables,work,verified},parent);
+    let result:string|undefined;
+    await this.transferTarget({kind:'batch',tables,operation,done:digest=>{result=digest;}},parent);
+    if (!result) throw Error('未获取目标表结构版本。');
+    return result;
   };
 
   private async verifyTransferTable(db:mysql.Connection, req:SqlAppendRequest, kind:TargetJob['kind']) {
@@ -417,7 +421,8 @@ export class MysqlAdapter implements SqlAdapter {
 
   private async runTransfer(job: TargetJob, signal: AbortSignal) {
     const req = job.kind==='batch' ? job.tables[0] : job.req;
-    const preview = (job.kind==='merge' || job.kind==='replace') && job.req.preview;
+    const preview = job.kind==='batch' ? job.operation.action==='inspect' :
+      (job.kind==='merge' || job.kind==='replace') && job.req.preview;
     this.ensurePool();
     if (this.readOnly) throw Error('只读连接不能写入。');
     const db = await mysql.createConnection({...this.controlOptions, database:req.database, multipleStatements:false,jsonStrings:true});
@@ -440,17 +445,7 @@ export class MysqlAdapter implements SqlAdapter {
         signal.throwIfAborted();
         const target = qualifyTable(table.table,'mysql',table.database);
         await db.query('SELECT 1 FROM '+target+' LIMIT 0' +
-          ((job.kind==='replace' && !preview) || job.kind==='batch' ? ' FOR UPDATE' : ''));
-      }
-      if (job.kind==='batch') {
-        const [rows]=await db.query<RowDataPacket[]>(
-          'SELECT DATABASE() AS db_name,@@foreign_key_checks AS foreign_checks,@@unique_checks AS unique_checks,'+
-          '@@transaction_isolation AS isolation_level');
-        const settings=rows[0];
-        if (settings?.db_name!==req.database || settings.isolation_level!=='REPEATABLE-READ' ||
-            String(settings.foreign_checks)!=='1' || String(settings.unique_checks)!=='1') {
-          throw Error('无法核实 MySQL 目标库、事务隔离级别或约束检查。');
-        }
+          ((job.kind==='replace' || job.kind==='batch') && !preview ? ' FOR UPDATE' : ''));
       }
       for (const table of ordered) await this.verifyTransferTable(db,table,job.kind);
       const write: Parameters<typeof verifiedBatches>[2] = async (sql,args) => {
@@ -464,10 +459,16 @@ export class MysqlAdapter implements SqlAdapter {
         return rows;
       };
       if (job.kind==='batch') {
-        await writeBatch('mysql',job.tables,job.work,signal,()=>({write,select}));
-        if (lost) throw Error('目标会话意外断开。');
-        signal.throwIfAborted();
-        job.verified();
+        const revisions:string[]=[];
+        for (const table of ordered) revisions.push(await mysqlBatchIdentity(db,table));
+        const digest=batchDigest(job.tables,revisions,job.operation);
+        if (job.operation.action==='apply') {
+          await writeBatch('mysql',job.tables,job.operation.work,signal,()=>({write,select}));
+          if (lost) throw Error('目标会话意外断开。');
+          signal.throwIfAborted();
+          job.operation.verified();
+        }
+        job.done(digest);
       } else if (job.kind === 'replace') {
         const identity = await mysqlReplacementIdentity(db, job.req);
         await replaceRows('mysql', job.req, identity, job.review, job.verified, signal, { write, select });
