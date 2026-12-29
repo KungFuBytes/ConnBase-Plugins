@@ -38,7 +38,8 @@ import { createRequest, type SqlSchemaCreate } from '../schemaCreate';
 import { cycleRequest, type SqlSchemaCycle } from '../schemaCycle';
 import { mysqlSchemaCreate, mysqlSchemaCycle } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
-import { mysqlCatalog } from './catalog';
+import { mysqlCatalog, mysqlRoutines } from './catalog';
+import { routineRequest, type SqlRoutines } from '../routines';
 import net from 'node:net';
 import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 
@@ -81,7 +82,7 @@ export class MysqlAdapter implements SqlAdapter {
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
       ...(config.type === 'mysql' && { 'sql.schema-session': this.schemaSession, 'sql.schema-create': this.schemaCreate,
-        'sql.catalog-search': this.catalogSearch }),
+        'sql.catalog-search': this.catalogSearch, 'sql.routines': this.routines }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'mysql' && { 'sql.verified-merge': this.mergeRows,
         'sql.schema-cycle': this.schemaCycle,
@@ -158,6 +159,16 @@ export class MysqlAdapter implements SqlAdapter {
     const version = String(rows[0]?.version ?? 'MySQL');
     return { version: `MySQL ${version}`, latencyMs: Math.round(performance.now() - start) };
   }
+
+  private routines: SqlRoutines = (input, parent) => withCancellation(this.running, parent, async signal => {
+    this.ensurePool();
+    if (!this.controlOptions || this.config.type !== 'mysql') throw Error('请先连接 MySQL。');
+    const req = routineRequest(input, false, this.controlOptions.database);
+    if (!this.controlOptions.database && SYSTEM_MYSQL_DBS.has(req.database.toLowerCase())) {
+      throw Error('目录查询超出当前连接的数据库范围。');
+    }
+    return mysqlRoutines(req, signal, this.controlOptions);
+  });
 
   private catalogSearch: SqlCatalogSearch = (input, parent) => withCancellation(this.running, parent, async signal => {
     this.ensurePool();

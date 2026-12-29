@@ -20,7 +20,8 @@ function fixture(configured = true) {
   const query = vi.spyOn(pg.Client.prototype, 'query').mockResolvedValue({ rows: [] });
   const statement = (i: number) => query.mock.calls[i][0] as Statement;
   const catalog = adapter.capabilities['sql.catalog-search'] as SqlCatalogSearch;
-  return { catalog, connect, query, end, statement };
+  const routines = adapter.capabilities['sql.routines'] as import('../../drivers/routines').SqlRoutines;
+  return { catalog, connect, query, end, statement, routines };
 }
 
 afterEach(() => {
@@ -29,6 +30,22 @@ afterEach(() => {
 });
 
 describe('PostgreSQL catalog search', () => {
+  it('resolves a function by schema and argument types, without defaults, body or dynamic SQL', async () => {
+    const {routines,query,statement,connect} = fixture();
+    const routine = {database,schema:'Acme',name:"A'B",type:'function',signature:'(integer)'} as const;
+    const request = {action:'resolveRoutine',routine} as const;
+    await expect(routines({...request,routine:{...routine,database:'other'}},signal)).rejects.toThrow();
+    await expect(routines({...request,routine:{...routine,signature:undefined}},signal)).rejects.toThrow();
+    expect(connect).not.toHaveBeenCalled();
+    query.mockResolvedValueOnce({rows:[{schema_name:routine.schema,object_name:routine.name,
+      object_type:routine.type,signature:routine.signature,body:'not shared'}]});
+    expect(await routines(request,signal)).toEqual({kind:'routines',items:[routine],hasMore:false});
+    const {text,values}=statement(0);
+    expect(values).toEqual([database,routine.schema,routine.name,routine.type,routine.signature]);
+    expect(text).not.toContain(routine.name);
+    expect(text).toMatch(/has_function_privilege/);
+    expect(text).not.toMatch(/prosrc|proargdefaults|pg_get_functiondef/);
+  });
   it('checks CONNECT and USAGE and omits system and temp schemas', async () => {
     const { catalog, connect, end, statement, query } = fixture();
     await expect(catalog({ ...search, database: 'outside' }, signal)).rejects.toThrow(/范围/);

@@ -40,6 +40,9 @@ for (const entry of readdirSync(import.meta.dirname, {withFileTypes: true})) {
     assert.equal(typeof db.capabilities?.['sql.schema-create'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.catalog-search'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.catalog-search'] === 'function', canMerge);
+    const routines = ['mysql','postgresql'].includes(runtime.driver);
+    assert.equal(runtime.profile.capabilities.includes('sql.routines'), routines);
+    assert.equal(typeof db.capabilities?.['sql.routines'] === 'function', routines);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-merge'), canMerge);
     assert.equal(typeof db.capabilities?.['sql.verified-merge'] === 'function', canMerge);
     assert.equal(runtime.profile.capabilities.includes('sql.verified-replace'), canMerge);

@@ -22,12 +22,29 @@ function fixture(configured = true) {
   const openedConfig = () => (open.mock.contexts[0] as { config: object }).config;
   const destroy = vi.spyOn(native.Connection.prototype, 'destroy');
   const catalog = adapter.capabilities['sql.catalog-search'] as SqlCatalogSearch;
-  return { catalog, execute, open, openedConfig, destroy, stream, adapter };
+  const routines = adapter.capabilities['sql.routines'] as import('../../drivers/routines').SqlRoutines;
+  return { catalog, execute, open, openedConfig, destroy, stream, adapter, routines };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('MySQL catalog search', () => {
+  it('pages routines by literal name in the fixed database, never returning definitions', async () => {
+    const {routines,execute,open,destroy}=fixture();
+    const list={action:'routines',database,query:"%_'",offset:7,limit:1} as const;
+    for (const bad of [{database:'other'}, {limit:0}, {offset:-1}, {sql:'unexpected'}]) {
+      await expect(routines({...list,...bad},signal)).rejects.toThrow();
+    }
+    expect(open).not.toHaveBeenCalled();
+    execute.mockResolvedValueOnce([[{object_name:'run',object_type:'procedure',definition:'hidden'},
+      {object_name:'run',object_type:'function'}]]);
+    expect(await routines(list,signal)).toEqual({kind:'routines',hasMore:true,
+      items:[{database,name:'run',type:'procedure'}]});
+    expect(execute.mock.calls[0][1]).toContain(list.query);
+    expect(execute.mock.calls[0][0].sql).toContain('LIMIT 2 OFFSET 7');
+    expect(execute.mock.calls[0][0].sql).not.toMatch(/ROUTINE_DEFINITION/i);
+    expect(destroy).toHaveBeenCalled();
+  });
   it('limits database scope before opening a private routed connection', async () => {
     const { catalog, execute, open, openedConfig, destroy, stream } = fixture();
     await expect(catalog({ ...search, database: 'outside' }, signal)).rejects.toThrow(/范围/);

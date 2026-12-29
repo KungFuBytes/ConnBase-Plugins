@@ -1,5 +1,6 @@
 import { createConnection, type ConnectionOptions, type RowDataPacket } from 'mysql2';
 import type { Socket } from 'node:net';
+import { routineResult, type RoutineQuery } from '../routines';
 import { catalogResult, networkCatalog, pageSql, type SqlCatalogRequest } from '../catalogSearch';
 
 function statement(req: Exclude<SqlCatalogRequest, { action: 'schemas' }>, configured?: string) {
@@ -41,6 +42,26 @@ export async function mysqlCatalog(req: SqlCatalogRequest, signal: AbortSignal, 
   if (req.action === 'schemas') return { kind: 'names' as const, names: [] };
   const database = req.action === 'databases' ? options.database : req.database;
   const { sql, values } = statement(req, options.database);
+  return catalogResult('mysql', req, await fetchRows(signal, options, database, sql, values));
+}
+
+export async function mysqlRoutines(scope: RoutineQuery, signal: AbortSignal, options: ConnectionOptions) {
+  const {database,request,page}=scope;
+  const values=[database];
+  let sql="SELECT ROUTINE_NAME AS object_name, LOWER(ROUTINE_TYPE) AS object_type FROM information_schema.ROUTINES " +
+    "WHERE CAST(ROUTINE_SCHEMA AS BINARY)=CAST(? AS BINARY) AND ROUTINE_TYPE IN ('FUNCTION','PROCEDURE')";
+  if (request.action==='resolveRoutine') {
+    sql+=' AND CAST(ROUTINE_NAME AS BINARY)=CAST(? AS BINARY) AND LOWER(ROUTINE_TYPE)=?';
+    values.push(request.routine.name,request.routine.type);
+  } else if (request.query) {
+    sql+=' AND LOCATE(CAST(LOWER(CONVERT(? USING utf8mb4)) AS BINARY),CAST(LOWER(CONVERT(ROUTINE_NAME USING utf8mb4)) AS BINARY))>0';
+    values.push(request.query);
+  }
+  sql+=' ORDER BY CAST(ROUTINE_NAME AS BINARY), ROUTINE_TYPE'+page;
+  return routineResult(scope,false,await fetchRows(signal,options,database,sql,values));
+}
+
+async function fetchRows(signal:AbortSignal,options:ConnectionOptions,database:string|undefined,sql:string,values:string[]) {
   // Keep the configured TLS identity and the adapter's existing SSH route.
   let socket: Socket | undefined;
   let client: ReturnType<typeof createConnection> | undefined;
@@ -54,5 +75,5 @@ export async function mysqlCatalog(req: SqlCatalogRequest, signal: AbortSignal, 
     client?.destroy();
     socket?.destroy();
   });
-  return catalogResult('mysql', req, rows);
+  return rows;
 }

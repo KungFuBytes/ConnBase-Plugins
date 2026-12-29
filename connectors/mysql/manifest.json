@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.mysql",
-  "version": "2.1.25",
+  "version": "2.1.26",
   "name": "MySQL",
   "description": "连接 MySQL 或 MariaDB 实例。",
   "author": "ConnBase",
@@ -33,7 +33,8 @@
           "sql.schema-cycle",
           "sql.schema-session",
           "sql.schema-create",
-          "sql.catalog-search"
+          "sql.catalog-search",
+          "sql.routines"
         ],
         "defaults": {
           "username": "root"

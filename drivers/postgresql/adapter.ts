@@ -36,7 +36,8 @@ import { createRequest, type CreateResult, type SqlSchemaCreate } from '../schem
 import { cycleRequest, rolledBackCycle, type CycleResult, type SqlSchemaCycle } from '../schemaCycle';
 import { postgresCreate, postgresCycle } from './schemaCreate';
 import { catalogRequest, type SqlCatalogSearch } from '../catalogSearch';
-import { postgresCatalog } from './catalog';
+import { postgresCatalog, postgresRoutines } from './catalog';
+import { routineRequest, type SqlRoutines } from '../routines';
 import { Client, Pool, types, type PoolConfig } from 'pg';
 
 // JSON null is not SQL NULL. The default JSON/Date parsers also round large
@@ -78,7 +79,7 @@ export class PostgresAdapter implements SqlAdapter {
         this.runQuery(sql, database, signal, { values }),
       'sql.stream-rows': this.streamRows,
       ...(config.type === 'postgresql' && { 'sql.schema-session': this.schemaSession,
-        'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch }),
+        'sql.schema-create': this.schemaCreate, 'sql.catalog-search': this.catalogSearch, 'sql.routines': this.routines }),
       ...(!this.readOnly && { 'sql.verified-append': this.appendRows }),
       ...(!this.readOnly && config.type === 'postgresql' && { 'sql.verified-merge': this.mergeRows,
         'sql.verified-replace': this.replaceTable, 'sql.verified-delete': this.deleteSelected, 'sql.verified-batch': this.batchRows, 'sql.schema-cycle': this.schemaCycle }),
@@ -377,6 +378,12 @@ export class PostgresAdapter implements SqlAdapter {
     const ver = String(res.rows[0]?.server_version ?? 'PostgreSQL');
     return { version: `PostgreSQL ${ver}`, latencyMs: Math.round(performance.now() - start) };
   }
+
+  private routines: SqlRoutines = (input, parent) => withCancellation(this.running, parent, async signal => {
+    if (this.config.type !== 'postgresql' || !this.pools.has(this.defaultDb)) throw Error('请先连接 PostgreSQL。');
+    const req = routineRequest(input, true, this.config.database);
+    return postgresRoutines(req, signal, this.connectionOptions(req.database, true));
+  });
 
   private catalogSearch: SqlCatalogSearch = (input, parent) => withCancellation(this.running, parent, async signal => {
     if (this.config.type !== 'postgresql' || !this.pools.has(this.defaultDb)) throw Error('请先连接 PostgreSQL。');
