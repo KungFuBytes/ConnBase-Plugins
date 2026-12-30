@@ -121,6 +121,33 @@ describe('SQLite streaming source', () => {
     } finally { await close(); }
   });
 
+  it('persists CTE and commented writes with RETURNING, and rejects unsaved partial results', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'connbase-returning-'));
+    const file = join(dir, 'source.sqlite');
+    const { adapter, run, stream, close } = await fixture(file);
+    try {
+      await run('CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT)');
+      expect(await run("WITH src AS (SELECT 1 AS id) INSERT INTO items SELECT id,'saved' FROM src RETURNING id"))
+        .toEqual([{id:1}]);
+      const fresh = await fixture(file);
+      try { expect(await fresh.run('SELECT * FROM items')).toEqual([{id:1,value:'saved'}]); }
+      finally { await fresh.close(); }
+      await run("/* update */ UPDATE items SET value='edited' WHERE id=1 RETURNING value");
+      const check = await fixture(file,true);
+      try {
+        expect(await check.run('WITH src AS (SELECT * FROM items) SELECT * FROM src')).toEqual([{id:1,value:'edited'}]);
+        expect((await check.adapter.executeQuery("WITH src AS (SELECT 1) DELETE FROM items RETURNING id")).hasError).toBe(true);
+      } finally { await check.close(); }
+      const result = await adapter.executeQuery("WITH src AS (SELECT 2) INSERT INTO items SELECT *, 'pending' FROM src RETURNING id; SELECT * FROM missing");
+      expect(result.hasError).toBe(true);
+      await expect(stream(committed, vi.fn(ignore), signal)).rejects.toThrow(/未保存/);
+    } finally {
+      await close();
+      await unlink(file);
+      await rmdir(dir);
+    }
+  });
+
   it('rejects an in-memory partial script when a later failure prevented the file save', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'connbase-stream-'));
     const file = join(dir, 'source.sqlite');

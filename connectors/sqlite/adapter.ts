@@ -674,11 +674,15 @@ export class SqliteAdapter implements SqlAdapter {
   // An unreviewed statement can replace a just-created parent and reuse its
   // root page. Expire its receipt before attempting any SQL not proven read-only,
   // including partial scripts, commented DDL and WITH ... RETURNING.
-  private checkSql(sql: string) {
-    try { assertReadOnlySql(sql,'sqlite'); }
+  private checkSqlForWrite(sql: string): boolean {
+    try {
+      assertReadOnlySql(sql,'sqlite');
+      return false;
+    }
     catch {
       if (this.readOnly) throw Error('只读模式 (read-only) 禁止执行该语句。');
       this.createGeneration = randomUUID();
+      return true;
     }
   }
 
@@ -692,7 +696,7 @@ export class SqliteAdapter implements SqlAdapter {
         let db = original;
         try {
           task.throwIfAborted();
-          this.checkSql(sql);
+          this.checkSqlForWrite(sql);
           // WITH may end in DML, including RETURNING. Stage all potential writes
           // until iteration, cancellation checks and atomic persistence succeed.
           if (!this.readOnly && command !== 'SELECT' && command !== 'EXPLAIN') {
@@ -746,10 +750,8 @@ export class SqliteAdapter implements SqlAdapter {
     for (const stmtSql of statements) {
       const start = performance.now();
       try {
-        const isWrite = /^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|REPLACE|VACUUM|REINDEX)/i.test(
-          stmtSql
-        );
-        this.checkSql(stmtSql);
+        // Column count and the first SQL keyword both miss writes with RETURNING.
+        const isWrite = this.checkSqlForWrite(stmtSql);
 
         const stmt = db.prepare(stmtSql);
         const cols = uniqueLabels(stmt.getColumnNames());
