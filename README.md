@@ -1,28 +1,37 @@
 # ConnBase Plugins
 
-[ConnBase](https://github.com/KungFuBytes/ConnBase) 的官方免费开源连接器和工具插件。项目使用 MIT 许可证，第三方组件遵循各自的许可证。
+为 [ConnBase](https://github.com/KungFuBytes/ConnBase) 提供免费开源的连接器、工具和[数据工作台](workbenches/data)。连接器管理数据库会话，工具按声明的权限读取数据，工作台提供查询、表格、终端和数据迁移界面。主项目使用 MIT 许可，第三方组件按各自许可证分发。
 
-[GitHub](https://github.com/KungFuBytes/ConnBase-Plugins) · [Gitee](https://gitee.com/chaolemen/connbase-plugins)
-## 使用插件
+[GitHub 源码](https://github.com/KungFuBytes/ConnBase-Plugins) · [Gitee 源码](https://gitee.com/chaolemen/connbase-plugins) · [Windows 下载与安装](https://github.com/KungFuBytes/ConnBase/releases/tag/v2.0.0-beta.5) · [国内下载](https://gitee.com/chaolemen/connbase/releases/tag/v2.0.0-beta.5)
 
-在下表选择需要的插件，下载发行附件中的 .cbp 文件。核对同一发行页的 SHA-256，在 ConnBase 中打开「扩展中心 → 导入本地插件」，检查权限、版本、依赖后确认。Windows 新配置会安装客户端随附的插件。更新连接器前请断开对应连接和隧道。
+## 我要装哪些扩展？
 
-MySQL 连接器提供 mysql.binlog.read 能力，Binlog 需要匹配的 MySQL 连接和相应权限。工具不会从项目代码中读取用户的连接信息。达梦仅提供适配器源码，不分发厂商驱动。
+| 任务 | 需要安装 |
+| --- | --- |
+| 格式化 JSON 或处理 Base64、URL | 对应的工具 `.cbp`，无需数据库 |
+| 连接数据库并运行 SQL | 匹配的数据工作台 `.cbw` 和相应连接器 `.cbp` |
+| 分析 MySQL Binlog | 数据工作台、MySQL 连接器、Binlog 分析工具，绑定有读取权限的 MySQL 连接 |
+
+Windows 轻量版按需安装。在客户端的「扩展中心」选择「安装数据工作台」，载入和安装包同一发行版的 `.cbw`，保存工作后重启。普通插件在「官方目录」选择，也可从下表下载 `.cbp` 和摘要，核对 SHA-256 后「导入本地插件」。更新连接器前请先断开相关连接和隧道。
+
+## 连接器与工具
+
+Binlog 分析依赖 `mysql.binlog.read`，使用前会校验连接器、服务器日志状态和读取权限。达梦仅提供适配器源码，不分发厂商驱动。
 
 | 插件 | 标识 | 下载 |
 |---|---|---|
 | [ClickHouse](connectors/clickhouse/README.md) | drivers.clickhouse | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.clickhouse-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.clickhouse-v2.0.2) |
 | [Elastic](connectors/elasticsearch/README.md) | drivers.elasticsearch | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.elasticsearch-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.elasticsearch-v2.0.2) |
-| [人大金仓](connectors/kingbase/README.md) | drivers.kingbase | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.kingbase-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.kingbase-v2.0.2) |
+| [人大金仓](connectors/kingbase/README.md) | drivers.kingbase | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.kingbase-v2.0.24) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.kingbase-v2.0.24) |
 | [Mongo](connectors/mongodb/README.md) | drivers.mongodb | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.mongodb-v2.0.1) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.mongodb-v2.0.1) |
-| [MSSQL](connectors/mssql/README.md) | drivers.mssql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.mssql-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.mssql-v2.0.2) |
-| [MySQL](connectors/mysql/README.md) | drivers.mysql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.mysql-v2.1.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.mysql-v2.1.2) |
-| [OceanBase](connectors/oceanbase/README.md) | drivers.oceanbase | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.oceanbase-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.oceanbase-v2.0.2) |
-| [openGauss](connectors/opengauss/README.md) | drivers.opengauss | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.opengauss-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.opengauss-v2.0.2) |
-| [Postgres](connectors/postgresql/README.md) | drivers.postgresql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.postgresql-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.postgresql-v2.0.2) |
+| [MSSQL](connectors/mssql/README.md) | drivers.mssql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.mssql-v2.0.5) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.mssql-v2.0.5) |
+| [MySQL](connectors/mysql/README.md) | drivers.mysql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.mysql-v2.1.26) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.mysql-v2.1.26) |
+| [OceanBase](connectors/oceanbase/README.md) | drivers.oceanbase | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.oceanbase-v2.0.26) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.oceanbase-v2.0.26) |
+| [openGauss](connectors/opengauss/README.md) | drivers.opengauss | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.opengauss-v2.0.24) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.opengauss-v2.0.24) |
+| [Postgres](connectors/postgresql/README.md) | drivers.postgresql | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.postgresql-v2.0.24) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.postgresql-v2.0.24) |
 | [Redis](connectors/redis/README.md) | drivers.redis | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.redis-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.redis-v2.0.2) |
-| [SQLite](connectors/sqlite/README.md) | drivers.sqlite | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.sqlite-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.sqlite-v2.0.2) |
-| [SSH/SFTP](connectors/ssh/README.md) | drivers.ssh | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.ssh-v2.0.1) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.ssh-v2.0.1) |
+| [SQLite](connectors/sqlite/README.md) | drivers.sqlite | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.sqlite-v2.0.23) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.sqlite-v2.0.23) |
+| [SSH/SFTP](connectors/ssh/README.md) | drivers.ssh | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/drivers.ssh-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/drivers.ssh-v2.0.2) |
 | [Base64 编解码](tools/base64/README.md) | tools.base64 | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/tools.base64-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/tools.base64-v2.0.2) |
 | [Binlog 分析](tools/binlog/README.md) | tools.binlog | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/tools.binlog-v2.0.1) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/tools.binlog-v2.0.1) |
 | [JSON 格式化](tools/json/README.md) | tools.json | [GitHub](https://github.com/KungFuBytes/ConnBase-Plugins/releases/tag/tools.json-v2.0.2) · [Gitee](https://gitee.com/chaolemen/connbase-plugins/releases/tag/tools.json-v2.0.2) |
