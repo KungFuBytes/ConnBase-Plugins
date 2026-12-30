@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.mssql",
-  "version": "2.0.2",
+  "version": "2.0.5",
   "name": "MSSQL",
   "description": "连接 Microsoft SQL Server。",
   "author": "ConnBase",
@@ -18,7 +18,7 @@
         "kind": "sql",
         "transport": "tcp",
         "accentColor": "#EF4444",
-        "capabilities": [],
+        "capabilities": ["sql.safe-mutations", "sql.bound-query"],
         "defaults": {
           "username": "sa"
         }

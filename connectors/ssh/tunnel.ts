@@ -6,10 +6,7 @@ import type { SSHConfig, ActiveSshTunnel } from '../../sdk/driver';
 
 const fault = (code: string, fingerprint?: string) => Object.assign(new Error(code), {code, fingerprint});
 
-export async function createSshTunnel(
-  ssh: SSHConfig, remoteHost: string, remotePort: number, timeoutMs = 15000,
-  signal?: AbortSignal, onLost?: () => void,
-): Promise<ActiveSshTunnel> {
+export async function createSshHub(ssh: SSHConfig, timeoutMs = 15000, signal?: AbortSignal) {
   if (!ssh.enabled || !ssh.host.trim() || !ssh.username.trim()) throw fault('SSH_ERROR');
   signal?.throwIfAborted();
   const client = new Client();
@@ -31,6 +28,65 @@ export async function createSshTunnel(
     } catch { throw fault('SSH_KEY'); }
   } else options.password = ssh.password || '';
 
+  const channels = new Set<(failure: Error) => void>();
+  let failure: Error | undefined;
+  let pendingReject: ((error: Error) => void) | undefined;
+  const abort = () => lose(fault('SSH_CLOSED'));
+  const timeout = setTimeout(() => lose(fault('SSH_TIMEOUT')), timeoutMs);
+  function lose(error: Error) {
+    if (failure) return;
+    failure = rejection || error;
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+    pendingReject?.(failure);
+    for (const notify of channels) notify(failure);
+    client.end();
+    client.destroy();
+  }
+  signal?.addEventListener('abort',abort,{once:true});
+  client.on('error', err => {
+    const {level, code} = err as Error & {level?:string;code?:string};
+    if (level==='client-authentication') lose(fault('SSH_AUTH'));
+    else if (code==='ENOTFOUND'||code==='EAI_AGAIN') lose(fault(code));
+    else lose(fault(level==='client-timeout'?'SSH_TIMEOUT':'SSH_ERROR'));
+  });
+  client.once('end',abort).once('close',abort);
+  await new Promise<void>((ready,reject) => {
+    pendingReject = reject;
+    client.once('ready', () => {
+      clearTimeout(timeout);
+      pendingReject=undefined;
+      ready();
+    });
+    try { client.connect(options); }
+    catch { lose(fault(ssh.authMethod==='privateKey'?'SSH_KEY':'SSH_ERROR')); }
+  });
+  return {
+    close: abort,
+    get failure() { return failure; },
+    async forward(host:string, port:number, timeout:number, signal?:AbortSignal, onLost?:()=>void) {
+      if (failure) throw failure;
+      return forward(client,channels,host,port,timeout,signal,onLost);
+    }
+  };
+}
+
+export async function createSshTunnel(
+  ssh: SSHConfig, remoteHost: string, remotePort: number, timeoutMs = 15000,
+  signal?: AbortSignal, onLost?: () => void,
+): Promise<ActiveSshTunnel> {
+  const hub = await createSshHub(ssh, timeoutMs, signal);
+  try {
+    const tunnel = await hub.forward(remoteHost, remotePort, timeoutMs, signal, onLost);
+    const close = tunnel.close;
+    tunnel.close = async () => { try { await close(); } finally { hub.close(); } };
+    return tunnel;
+  } catch (error) { hub.close(); throw error; }
+}
+
+async function forward(client:Client, channels:Set<(failure:Error)=>void>, remoteHost:string, remotePort:number,
+  timeoutMs:number, signal?:AbortSignal, onLost?:()=>void):Promise<ActiveSshTunnel> {
+  signal?.throwIfAborted();
   const sockets = new Set<net.Socket>();
   let closed = false, bound = false;
   let cleanup: Promise<void> | undefined;
@@ -62,6 +118,7 @@ export async function createSshTunnel(
   const close = () => {
     if (cleanup) return cleanup;
     closed = true;
+    channels.delete(lost);
     signal?.removeEventListener('abort',abort);
     clearTimeout(timeout);
     cleanup = new Promise<void>(done => {
@@ -69,14 +126,12 @@ export async function createSshTunnel(
       if (server.listening) server.close(() => done());
       else done();
     });
-    client.end();
-    client.destroy();
     return cleanup;
   };
   const tunnel: ActiveSshTunnel = { localHost:'127.0.0.1', localPort:0, close };
   const lost = (err: Error) => {
     if (closed) return;
-    tunnel.failure = rejection || err;
+    tunnel.failure = err;
     pendingReject?.(tunnel.failure);
     void close();
     if (bound) onLost?.();
@@ -84,21 +139,12 @@ export async function createSshTunnel(
   const abort = () => lost(fault('SSH_CLOSED'));
   const timeout = setTimeout(() => lost(fault('SSH_TIMEOUT')), timeoutMs);
   signal?.addEventListener('abort',abort,{once:true});
-  // Keep listeners after authentication. A broken tunnel must never crash the host.
-  client.on('error', err => {
-    const {level, code} = err as Error & {level?:string;code?:string};
-    if (level==='client-authentication') lost(fault('SSH_AUTH'));
-    else if (code==='ENOTFOUND'||code==='EAI_AGAIN') lost(fault(code));
-    else lost(fault(level==='client-timeout'?'SSH_TIMEOUT':'SSH_ERROR'));
-  });
-  client.once('end',abort).once('close',abort);
+  channels.add(lost);
   server.on('error', () => lost(fault('SSH_ERROR')));
   try {
     await new Promise<void>((ready, reject) => {
       pendingReject = reject;
-      client.once('ready', () => {
-        if (closed) return;
-        server.listen(0, tunnel.localHost, () => {
+      server.listen(0, tunnel.localHost, () => {
           if (closed) {server.close(); return;}
           const address=server.address();
           if (!address || typeof address==='string') return lost(fault('SSH_ERROR'));
@@ -107,10 +153,7 @@ export async function createSshTunnel(
           clearTimeout(timeout);
           bound=true;
           ready();
-        });
       });
-      try { client.connect(options); }
-      catch { lost(fault(ssh.authMethod==='privateKey'?'SSH_KEY':'SSH_ERROR')); }
     });
     return tunnel;
   } catch (error) {

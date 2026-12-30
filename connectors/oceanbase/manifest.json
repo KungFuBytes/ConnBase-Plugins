@@ -3,7 +3,7 @@
   "minAppVersion": "2.0.0-beta.4",
   "kind": "connector",
   "id": "drivers.oceanbase",
-  "version": "2.0.2",
+  "version": "2.0.26",
   "name": "OceanBase",
   "description": "连接 OceanBase 的 MySQL 租户。",
   "author": "ConnBase",
@@ -18,7 +18,14 @@
         "kind": "sql",
         "transport": "tcp",
         "accentColor": "#2563EB",
-        "capabilities": [],
+        "capabilities": [
+          "sql.safe-mutations",
+          "sql.bound-query",
+          "sql.cancel-query",
+          "sql.manual-transaction",
+          "sql.stream-rows",
+          "sql.verified-append"
+        ],
         "defaults": {
           "username": "root@sys"
         }

@@ -71,6 +71,14 @@ function snapshot(ref) {
 const relevant = file => !/\.(md|mdx)$/i.test(file) && !/\.(test|spec)\.[a-z]+$/.test(file) && !file.includes('/tests/');
 
 function affected(plugin, path) {
+  if (['drivers/tableStream.ts', 'drivers/verifiedMerge.ts', 'drivers/verifiedReplace.ts', 'drivers/verifiedDelete.ts', 'drivers/verifiedBatch.ts', 'drivers/schemaSession.ts', 'drivers/schemaCreate.ts', 'drivers/schemaCycle.ts', 'drivers/catalogSearch.ts'].includes(path)) return plugin.kind === 'connector' &&
+    ['mysql','oceanbase','postgresql','kingbase','opengauss','sqlite'].includes(plugin.name);
+  if (path === 'drivers/manualSql.ts' && plugin.name === 'mssql') return true;
+  if (path === 'drivers/manualSql.ts' || path === 'drivers/manualTransaction.ts' || path === 'drivers/routines.ts') {
+    return plugin.drivers.some(prefix => prefix === 'drivers/mysql/' || prefix === 'drivers/postgresql/');
+  }
+  if (path === 'drivers/sqlGrid.ts' || path === 'drivers/boundSql.ts') return plugin.kind === 'connector' &&
+    ['mysql', 'oceanbase', 'postgresql', 'kingbase', 'opengauss', 'sqlite', 'mssql'].includes(plugin.name);
   if (path.startsWith(plugin.folder + '/')) return true;
   if (path.startsWith('drivers/')) return plugin.drivers.some(prefix => path.startsWith(prefix));
   if (path.startsWith('tools/shared/')) return plugin.kind === 'tool' &&
