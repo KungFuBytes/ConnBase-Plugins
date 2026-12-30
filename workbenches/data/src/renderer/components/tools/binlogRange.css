@@ -1,0 +1,36 @@
+.bl-reader .bl-mode {
+  display:flex; align-items:center; gap:4px; flex-wrap:wrap;
+  padding:9px 20px; border-bottom:1px solid var(--cb-border);
+}
+.bl-reader .bl-mode button {
+  color:var(--cb-secondary); padding:6px 12px; font-size:13px; border-radius:6px;
+}
+.bl-reader .bl-mode button[aria-pressed=true] {
+  color:var(--cb-accent); background:var(--cb-active); font-weight:600;
+}
+.bl-reader .bl-mode span { color:var(--cb-muted);font-size:12px; margin-left:8px }
+.bl-reader .bl-coverage {
+  padding:12px 20px; font-size:13px; line-height:1.9; color:var(--cb-secondary);
+  background:var(--cb-panel); border-bottom:1px solid var(--cb-border);
+}
+.bl-reader .bl-coverage b {color:var(--cb-accent)}
+.bl-reader .bl-partial b {color:var(--cb-text)}
+.bl-reader .bl-partial {background:#db930f14;border-left:3px solid #d99418}
+.bl-reader .bl-coverage .cb-row {flex-wrap:wrap;gap:12px}
+.bl-reader .bl-progress progress {width:min(440px,80%);accent-color:var(--cb-accent)}
+.bl-reader .bl-groups table td {cursor:default;max-width:210px}
+.bl-reader .bl-groups td .ct-link {white-space:nowrap}
+.bl-reader .bl-groups td:nth-child(4) {font-weight:600}
+.bl-reader .bl-group-actions>div {width:min(36%,320px)}
+.bl-reader .bl-controls .bl-file {min-width:min(220px,100%)}
+.bl-reader .bl-controls .bl-cap input {width:102px}
+.bl-reader .bl-error-actions {display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+.bl-reader .bl-error-actions span {flex:1 1 260px}
+
+.bl-reader > header, .bl-reader .bl-state > .cb-row {flex-wrap:wrap}
+.bl-reader .bl-state > .cb-row {justify-content:center}
+.bl-reader .bl-state [role=alert] {max-width:36rem;overflow-wrap:anywhere}
+.bl-reader .bl-mode .bl-verified {
+  display:inline-flex;align-items:center;gap:4px;margin-left:auto;
+  color:var(--cb-success);white-space:nowrap;
+}
