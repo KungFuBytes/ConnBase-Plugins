@@ -7,7 +7,7 @@ import type { LocalTool } from '@host/src/shared/types/localTools';
 import { getApi } from '@host/src/renderer/services/api';
 import { useAppStore } from '@host/src/renderer/store/useAppStore';
 import './binlogRange.css';
-import { tableReport, type BinlogTable } from '@host/src/renderer/components/tools/binlogScope';
+import { tableReport, type BinlogTable } from './binlogScope';
 
 const statusText = {
   complete:'扫描完成', limit:'达到扫描上限', cancelled:'已取消', error:'扫描中断', expired:'日志已变化',

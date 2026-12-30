@@ -15,14 +15,21 @@ import { filterLabel } from '@host/src/renderer/components/tools/PluginInfo';
 import { ScriptOutput, TEXT_LIMIT, textBytes, useScriptRun } from '@host/src/renderer/components/tools/ScriptRunner';
 import { BinlogRange, useBinlogScan } from './BinlogRange';
 import { LocalBinlogButton } from './LocalBinlog';
-import { matchesTable } from '@host/src/renderer/components/tools/binlogScope';
+import { matchesTable } from './binlogScope';
 import { BINLOG_SCAN_MAX_EVENTS } from '@host/src/shared/types/binlog';
 
 type Result = BinlogPage & {scanned: number; file: string; position: number; duration: number};
 const subject = (e: BinlogEvent) => [e.database, e.table].filter(Boolean).join('.') || (e.operation?'未知':'');
 const message = (err: unknown) => formatError(err).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 
-export function BinlogTab({tab}: {tab: WorkspaceTab}) {
+interface HostPolicy {
+  disabled(tool:LocalTool):boolean;
+  key(tool:LocalTool):string;
+  source(conn:ConnectionConfig):object;
+  extensions():void;
+}
+
+export function BinlogTab({tab,policy}: {tab: WorkspaceTab; policy?:HostPolicy}) {
   const { connections, statuses, plugins, localTools, navigate, connect, openConnectionModal, newConnection, openBinlog, resolveDependency, activeTabId, page } = useAppStore();
   const conn = connections.find(c => c.type === 'mysql' && c.id === tab.connectionId);
   const status = statuses[tab.connectionId];
@@ -37,13 +44,15 @@ export function BinlogTab({tab}: {tab: WorkspaceTab}) {
     : !plugin.available ? plugin.reason || '工具不可用'
     : conn && !compatible ? '当前连接器不支持此工具，请切换连接或在扩展中心检查' : '';
   const online = status?.status === 'connected';
-  const needsDriver = conn && plugin?.enabled && !compatible;
+  const needsDriver = conn && plugin?.enabled && !(tool && policy?.disabled(tool)) && !compatible;
   function recover() {
     const taskName = tool?.name ?? 'Binlog';
     if (needsDriver) resolveDependency({
       id:conn.connectorId||'drivers.mysql',taskName,driver:'mysql', requirements:toolRequirements(plugin),
+      ...policy?.source(conn),
     });
     else if (tab.toolId) resolveDependency({id:tab.toolId,taskName,binlogTool:true});
+    else if(policy)policy.extensions();
     else navigate('extensions');
   }
   return <div className="bl-reader">
@@ -72,12 +81,12 @@ export function BinlogTab({tab}: {tab: WorkspaceTab}) {
         {conn && <Button variant="primary" disabled={status?.status === 'connecting'} onClick={() => void connect(conn.id)}>
           {status?.status === 'connecting' ? '连接中…' : '连接 MySQL'}</Button>}
       </div></div> :
-    <Events key={[conn.id,conn.updatedAt,conn.connectorSource,status.connectedAt,connector?.id,connector?.version,tool.id,tool.version,tool.scriptHash].join('/')}
+    <Events policy={policy} key={[conn.id,conn.updatedAt,conn.connectorSource,status.connectedAt,connector?.id,connector?.version,tool.id,tool.version,tool.scriptHash,policy?.key(tool)].join('/')}
       tab={tab} conn={conn} tool={tool} plugin={plugin} />}
   </div>;
 }
 
-function Events({conn,tool,tab,plugin}: {conn: ConnectionConfig; tool: LocalTool; tab: WorkspaceTab; plugin: ToolPlugin}) {
+function Events({conn,tool,tab,plugin,policy}: {policy?:HostPolicy; conn: ConnectionConfig; tool: LocalTool; tab: WorkspaceTab; plugin: ToolPlugin}) {
   const record = useAppStore(s => s.recordHistory);
   const active = useAppStore(s => s.activeTabId === tab.id && !s.agentPanelOpen && s.page === 'workbench');
   const ask = useAppStore(s => s.openBinlogAnalysis);
@@ -235,7 +244,7 @@ function Events({conn,tool,tab,plugin}: {conn: ConnectionConfig; tool: LocalTool
     <div className="cb-row">
       <Button variant="primary" disabled={busy} onClick={() => void loadFiles()}><RefreshCw/>重新检测</Button>
       {check.stage === 'capability'
-        ? <Button onClick={() => useAppStore.getState().navigate('extensions')}>检查扩展</Button>
+        ? <Button onClick={() => policy ? policy.extensions() : useAppStore.getState().navigate('extensions')}>检查扩展</Button>
         : <Button onClick={() => useAppStore.getState().openConnectionModal(conn,plugin)}>编辑连接</Button>}
       {check.stage === 'connection' && <Button onClick={() => void connect(conn.id)}>重新连接</Button>}
       {check.stage === 'access' && <button className="ct-link" onClick={() => openTab({

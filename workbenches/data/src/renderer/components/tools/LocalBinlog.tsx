@@ -4,7 +4,7 @@ import type { LocalBinlogView, LocalBinlogRow, LocalTransaction, RowImage } from
 import { formatError } from '@host/src/shared/utils/formatters';
 import { Alert, Button, Dialog, DialogBody, DialogFooter, Input, Select } from '@host/src/renderer/design-system/index';
 import { getApi } from '@host/src/renderer/services/api';
-import { matchesTable, type BinlogTable } from '@host/src/renderer/components/tools/binlogScope';
+import { matchesTable, type BinlogTable } from './binlogScope';
 import './localBinlog.css';
 
 type Scope = { target?: BinlogTable };

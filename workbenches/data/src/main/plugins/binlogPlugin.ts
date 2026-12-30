@@ -1,6 +1,6 @@
 import { requireAppVersion } from '@host/src/shared/utils/pluginCompatibility';
 import type { ConnectionRegistry } from '@host/src/main/drivers/registry';
-import { checkBinlog, listBinlogs, readBinlog, scanBinlog } from '@host/src/main/tools/binlog';
+import { checkBinlog, listBinlogs, readBinlog, scanBinlog } from '../tools/binlog';
 import type { LocalToolStore } from '@host/src/main/tools/localTools';
 import { matchesFilter, type LocalTool } from '@host/src/shared/types/localTools';
 import type { BinlogCheck, BinlogRequest, BinlogScanProgress, BinlogScanRequest } from '@host/src/shared/types/binlog';
@@ -12,7 +12,10 @@ type ToolRef = Pick<LocalTool,'id'|'version'>;
 /** A filter reads only its selected events. Script analyzers read their page through ScriptHost. */
 export class BinlogPlugin {
   private readonly scans = new Map<string,AbortController>();
-  constructor(private registry: ConnectionRegistry, private packages: Pick<LocalToolStore,'list'|'scriptSource'>) {}
+  constructor(private registry: ConnectionRegistry, private packages: Pick<LocalToolStore,'list'|'scriptSource'> & {
+    authorize?: (installation:LocalTool)=>Promise<void>;
+    isBlocked?: (installation:LocalTool)=>boolean;
+  }) {}
 
   private access(ref:ToolRef, allowAnalyzer:boolean) {
     const resolve = () => {
@@ -29,8 +32,9 @@ export class BinlogPlugin {
     // Verify its snapshot once per operation. The permission check below remains live on every page.
     if (initial.script) this.packages.scriptSource(initial);
     const check = async () => {
+      if(this.packages.authorize)await this.packages.authorize(initial);
       const current = resolve();
-      if (identity(current)!==identity(initial) ||
+      if (this.packages.isBlocked?.(current) || identity(current)!==identity(initial) ||
           current.script!==initial.script || JSON.stringify(current.filter)!==JSON.stringify(initial.filter)) {
         throw new Error('工具已更换或停用，请重新打开。');
       }
